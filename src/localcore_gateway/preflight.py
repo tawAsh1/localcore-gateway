@@ -3,43 +3,65 @@
 Catches "worked locally, rejected by CreateGateway / CreateGatewayTarget"
 before you deploy. Three severities:
 
-* ERROR  -- hard API validation; the deploy WILL be rejected.
-* WARN   -- default service quotas; adjustable, may differ per account.
+* ERROR  -- hard validation; the deploy WILL be rejected, or the target ends
+  up in status FAILED (OpenAPI specs are validated asynchronously).
+* WARN   -- service quotas (adjustable per account unless the message says
+  otherwise), and constructs AWS documents as unsupported without documenting
+  that the deploy is rejected.
 * NOTICE -- local-only constructs with no AWS analog; nothing to deploy.
 
-Constraint sources (checked as of 2026-07; quotas are account-adjustable
-defaults):
+Constraint sources (checked as of 2026-12):
 
 * https://docs.aws.amazon.com/bedrock-agentcore-control/latest/APIReference/API_CreateGateway.html
 * https://docs.aws.amazon.com/bedrock-agentcore-control/latest/APIReference/API_CreateGatewayTarget.html
+* https://docs.aws.amazon.com/bedrock-agentcore-control/latest/APIReference/API_SchemaDefinition.html
+* https://docs.aws.amazon.com/bedrock-agentcore-control/latest/APIReference/API_McpServerTargetConfiguration.html
+* https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-add-target-lambda.html
+* https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-schema-openapi.html
 * https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/bedrock-agentcore-limits.html
 
 Deliberately config-only: ``preflight()`` constructs NO targets (no network,
 no subprocesses -- MCP discovery must not fire). Tool sets that only exist
-at runtime (openapi specs, MCP/aws-gateway upstream catalogs) are therefore
-not preflighted; only what the config declares is.
+at runtime (MCP/aws-gateway upstream catalogs) are therefore not preflighted;
+only what the config declares, or references as a local file, is.
 """
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
-from localcore_gateway.config import GatewayConfig, ToolSpec
+import yaml
+
+from localcore_gateway.config import GatewayConfig, OpenAPITargetConfig, ToolSpec
 
 # --- CreateGateway / CreateGatewayTarget name patterns (hard validation) ---
 _GATEWAY_NAME_RE = re.compile(r"([0-9a-zA-Z][-]?){1,48}")
 _TARGET_NAME_RE = re.compile(r"([0-9a-zA-Z][-]?){1,100}")
+
+# --- McpServerTargetConfiguration.endpoint pattern (hard validation) ---
+_MCP_ENDPOINT_RE = re.compile(r"https://.*")
+
+# --- SchemaDefinition: the JSON Schema subset of a Lambda tool schema ---
+_SCHEMA_KEYWORDS = frozenset({"type", "description", "properties", "required", "items"})
+_SCHEMA_TYPES = ("string", "number", "object", "array", "boolean", "integer")
 
 # --- default service quotas (account-adjustable) ---
 _MAX_TARGETS_PER_GATEWAY = 100
 _MAX_TOOLS_PER_TARGET = 1000
 _MAX_TOOL_NAME_LEN = 256
 _MAX_INLINE_SCHEMA_BYTES = 1_000_000  # 1 MB inline toolSchema payload per target
-_MAX_TIMEOUT_SEC = 900.0  # gateway invocation timeout: 15 minutes
+
+# Gateway invocation timeout: 15 minutes, NOT adjustable. Still a WARN: a local
+# timeout_sec is never deployed, so nothing is rejected -- longer calls just
+# cannot complete on AWS.
+_MAX_TIMEOUT_SEC = 900.0
 
 # Hard documented limit for Smithy models (gateway-building-smithy-targets).
 _MAX_SMITHY_MODEL_BYTES = 10_000_000
@@ -51,6 +73,49 @@ _LOCAL_ONLY_RULES: tuple[tuple[str, Callable[[Any], bool]], ...] = (
     ("aws-gateway passthrough target", lambda tc: tc.type == "aws-gateway"),
     ("MCP target in stdio `command` mode", lambda tc: tc.type == "mcp" and bool(tc.command)),
 )
+
+# --- OpenAPI targets (gateway-schema-openapi) ---
+# The docs state requirements and an "unsupported" list, but not what happens
+# on a violation. ERROR is kept to what real deploys were reported to end
+# FAILED on: no `openapi` attribute, no operationId, no https server URL
+# (service messages quoted in https://github.com/badmintoncryer/cdk-preflight,
+# rule pf-agentcore-gateway-target-openapi-schema). The unsupported list is
+# WARN: AWS's own sample specs use oneOf/anyOf/allOf and deepObject parameters.
+# `securitySchemes` is on that list too but not reported: nearly every spec has
+# it, and auth is configured outside the spec here as on AWS.
+_OPENAPI_VERSION_RE = re.compile(r"3\.[01](\..*)?")
+_HTTP_METHODS = ("get", "put", "post", "delete", "options", "head", "patch", "trace")
+_OPENAPI_MEDIA_TYPES = frozenset(
+    {"application/json", "application/xml", "multipart/form-data", "application/x-www-form-urlencoded"}
+)
+_COMPOSITION_KEYWORDS = ("oneOf", "anyOf", "allOf")
+# Where subschemas live inside a schema object. Everything else (`example`,
+# `default`, `enum`, extensions) is data, and must not be read as schema.
+_SUBSCHEMA_MAPS = ("properties", "patternProperties", "dependentSchemas", "$defs", "definitions")
+_SUBSCHEMA_LISTS = (*_COMPOSITION_KEYWORDS, "prefixItems")
+_SUBSCHEMAS = (
+    "items",
+    "additionalProperties",
+    "unevaluatedProperties",
+    "unevaluatedItems",
+    "propertyNames",
+    "contains",
+    "not",
+    "if",
+    "then",
+    "else",
+)
+# Default (style, explode) per parameter location; `explode` None = any value
+# (a query array is plain `form` serialization either way).
+_PARAM_DEFAULTS: dict[str, tuple[str, bool | None]] = {
+    "path": ("simple", False),
+    "query": ("form", None),
+    "header": ("simple", False),
+    "cookie": ("form", True),
+}
+
+# Paths listed per finding; the rest is summarized as "and N more".
+_MAX_LISTED = 5
 
 Severity = Literal["ERROR", "WARN", "NOTICE"]
 
@@ -77,6 +142,301 @@ def _target_timeout(tc: Any) -> float | None:
     if tc.type == "lambda":
         return tc.lambda_.timeout_sec
     return getattr(tc, "timeout_sec", None)
+
+
+def _listed(items: list[str]) -> str:
+    """The first few items, so one large schema cannot flood the output."""
+    shown = ", ".join(items[:_MAX_LISTED])
+    rest = len(items) - _MAX_LISTED
+    return f"{shown} and {rest} more" if rest > 0 else shown
+
+
+def _dict(node: Any) -> dict[Any, Any]:
+    return node if isinstance(node, dict) else {}
+
+
+def _list(node: Any) -> list[Any]:
+    return node if isinstance(node, list) else []
+
+
+def _schema_problems(schema: Any, path: str) -> Iterator[tuple[str, str, str]]:
+    """``(kind, path, detail)`` for everything SchemaDefinition cannot express.
+
+    Kinds: ``keyword`` (detail = the keyword), ``type`` and ``shape``.
+    Contents of unsupported keywords are not walked: the keyword itself has to
+    go, and what is inside follows other rules.
+    """
+    if not isinstance(schema, dict):
+        yield "shape", path, "must be a schema object"
+        return
+
+    for key in schema:
+        if key not in _SCHEMA_KEYWORDS:
+            yield "keyword", f"{path}.{key}", str(key)
+
+    if "type" not in schema:
+        yield "type", f"{path}.type", "missing"
+    elif schema["type"] not in _SCHEMA_TYPES:
+        yield "type", f"{path}.type", json.dumps(schema["type"], default=str)
+
+    if not isinstance(schema.get("description", ""), str):
+        yield "shape", f"{path}.description", "must be a string"
+
+    required = schema.get("required", [])
+    if not isinstance(required, list) or not all(isinstance(r, str) for r in required):
+        yield "shape", f"{path}.required", "must be a list of property names"
+
+    properties = schema.get("properties", {})
+    if isinstance(properties, dict):
+        for name, sub in properties.items():
+            yield from _schema_problems(sub, f"{path}.properties.{name}")
+    else:
+        yield "shape", f"{path}.properties", "must be a mapping"
+
+    if "items" in schema:
+        yield from _schema_problems(schema["items"], f"{path}.items")
+
+
+def _tool_schema_findings(tool: ToolSpec, loc: str) -> Iterator[Finding]:
+    """At most one finding per kind of problem, over both schemas of a tool."""
+    schemas = {"inputSchema": tool.input_schema}
+    if tool.output_schema is not None:
+        schemas["outputSchema"] = tool.output_schema
+    problems = [p for field, schema in schemas.items() for p in _schema_problems(schema, field)]
+
+    keywords = Counter(detail for kind, _, detail in problems if kind == "keyword")
+    if keywords:
+        counts = ", ".join(f"{k} (x{n})" if n > 1 else k for k, n in sorted(keywords.items()))
+        yield Finding(
+            "ERROR",
+            loc,
+            f"unsupported JSON Schema keywords: {counts}; AgentCore's SchemaDefinition only has "
+            f"type, description, properties, required and items "
+            f"-- at {_listed([path for kind, path, _ in problems if kind == 'keyword'])}",
+        )
+
+    types = [f"{path} ({detail})" for kind, path, detail in problems if kind == "type"]
+    if types:
+        yield Finding(
+            "ERROR",
+            loc,
+            f"every schema needs a single `type` out of {', '.join(_SCHEMA_TYPES)} -- at {_listed(types)}",
+        )
+
+    shapes = [f"{path} ({detail})" for kind, path, detail in problems if kind == "shape"]
+    if shapes:
+        yield Finding("ERROR", loc, f"malformed schema for AgentCore's SchemaDefinition -- at {_listed(shapes)}")
+
+    # A missing or invalid top-level type is already reported above.
+    top = [
+        f"{field}.type ({json.dumps(schema['type'])})"
+        for field, schema in schemas.items()
+        if schema.get("type") in _SCHEMA_TYPES and schema["type"] != "object"
+    ]
+    if top:
+        yield Finding("ERROR", loc, f"the top-level schema type must be `object` -- at {_listed(top)}")
+
+
+class _OpenAPIScan:
+    """Collects the constructs AWS lists as unsupported in an OpenAPI spec.
+
+    Follows the OpenAPI object structure, so a property, example value or
+    extension that is merely *named* like a construct is not reported.
+    ``$ref`` is not followed: components are scanned once, where they are
+    defined.
+    """
+
+    def __init__(self, spec: dict[str, Any]) -> None:
+        self.found: dict[str, list[str]] = {}
+        self._seen: set[int] = set()  # YAML aliases can make a schema cyclic
+
+        if spec.get("webhooks"):
+            self._add("webhooks", "webhooks")
+        for path, item in _dict(spec.get("paths")).items():
+            self._path_item(item, f"paths.{path}")
+
+        components = _dict(spec.get("components"))
+        for section, scan in (
+            ("schemas", self._schema),
+            ("parameters", self._parameter),
+            ("requestBodies", self._content),
+            ("responses", self._response),
+            ("headers", self._content),
+            ("pathItems", self._path_item),
+        ):
+            for name, node in _dict(components.get(section)).items():
+                scan(node, f"components.{section}.{name}")
+        for section in ("callbacks", "links"):
+            if components.get(section):
+                self._add(section, f"components.{section}")
+
+    def _add(self, construct: str, path: str) -> None:
+        self.found.setdefault(construct, []).append(path)
+
+    def _path_item(self, item: Any, path: str) -> None:
+        item = _dict(item)
+        self._parameters(item, path)
+        for method in _HTTP_METHODS:
+            op = _dict(item.get(method))
+            op_path = f"{path}.{method}"
+            self._parameters(op, op_path)
+            self._content(op.get("requestBody"), f"{op_path}.requestBody")
+            for status, response in _dict(op.get("responses")).items():
+                self._response(response, f"{op_path}.responses.{status}")
+            if op.get("callbacks"):
+                self._add("callbacks", f"{op_path}.callbacks")
+
+    def _parameters(self, owner: dict[Any, Any], path: str) -> None:
+        for i, param in enumerate(_list(owner.get("parameters"))):
+            self._parameter(param, f"{path}.parameters[{_dict(param).get('name', i)}]")
+
+    def _parameter(self, param: Any, path: str) -> None:
+        param = _dict(param)
+        default = _PARAM_DEFAULTS.get(str(param.get("in")))
+        if default:
+            style, explode = default
+            if param.get("style", style) != style or (
+                explode is not None and param.get("explode", explode) is not explode
+            ):
+                self._add("complex parameter serialization (style/explode)", path)
+        self._content(param, path)
+
+    def _response(self, response: Any, path: str) -> None:
+        response = _dict(response)
+        self._content(response, path)
+        for name, header in _dict(response.get("headers")).items():
+            self._content(header, f"{path}.headers.{name}")
+        if response.get("links"):
+            self._add("links", f"{path}.links")
+
+    def _content(self, owner: Any, path: str) -> None:
+        """The `schema` and/or `content` of a parameter, header, body or response."""
+        owner = _dict(owner)
+        self._schema(owner.get("schema"), f"{path}.schema")
+        for media_type, media in _dict(owner.get("content")).items():
+            media_path = f"{path}.content.{media_type}"
+            if str(media_type).partition(";")[0].strip().lower() not in _OPENAPI_MEDIA_TYPES:
+                self._add("media types other than JSON, XML and form data", media_path)
+            self._schema(_dict(media).get("schema"), f"{media_path}.schema")
+
+    def _schema(self, schema: Any, path: str) -> None:
+        if not isinstance(schema, dict) or id(schema) in self._seen:
+            return
+        self._seen.add(id(schema))
+        for keyword in _COMPOSITION_KEYWORDS:
+            if keyword in schema:
+                self._add(keyword, f"{path}.{keyword}")
+        for keyword in _SUBSCHEMA_MAPS:
+            for name, sub in _dict(schema.get(keyword)).items():
+                self._schema(sub, f"{path}.{keyword}.{name}")
+        for keyword in _SUBSCHEMA_LISTS:
+            for i, sub in enumerate(_list(schema.get(keyword))):
+                self._schema(sub, f"{path}.{keyword}[{i}]")
+        for keyword in _SUBSCHEMAS:
+            self._schema(schema.get(keyword), f"{path}.{keyword}")
+
+
+def _operations_without_id(spec: dict[str, Any]) -> list[str]:
+    shared = _dict(_dict(spec.get("components")).get("pathItems"))
+    missing = []
+    for path, raw in _dict(spec.get("paths")).items():
+        item = _dict(raw)
+        ref = item.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/components/pathItems/"):
+            item = {**_dict(shared.get(ref.rsplit("/", 1)[1])), **item}
+        missing += [
+            f"{method.upper()} {path}"
+            for method in _HTTP_METHODS
+            if isinstance(item.get(method), dict) and not item[method].get("operationId")
+        ]
+    return missing
+
+
+def _resolved_url(server: dict[str, Any]) -> str:
+    """The server URL with its variables' defaults filled in."""
+    url = server["url"]
+    for name, variable in _dict(server.get("variables")).items():
+        url = url.replace(f"{{{name}}}", str(_dict(variable).get("default", "")))
+    return url
+
+
+def _server_problem(server: Any) -> str | None:
+    """Why AgentCore cannot call this ``servers[]`` entry (None = usable)."""
+    url = _dict(server).get("url")
+    if not isinstance(url, str) or not url:
+        return "has no url"
+    try:
+        parts = urlsplit(_resolved_url(server))
+        host = parts.hostname
+    except ValueError:
+        return f"{url!r} is not a valid URL"
+    if parts.scheme.lower() != "https" or not host:
+        return f"{url!r} is not an absolute https:// URL"
+    return None
+
+
+def _is_private(server: dict[str, Any]) -> bool:
+    host = urlsplit(_resolved_url(server)).hostname or ""
+    try:
+        return not ipaddress.ip_address(host).is_global
+    except ValueError:  # a host name (never resolved: preflight does no DNS)
+        return host == "localhost" or host.endswith(".localhost")
+
+
+def _openapi_findings(cfg: GatewayConfig, tc: OpenAPITargetConfig, loc: str) -> Iterator[Finding]:
+    try:
+        spec = cfg.openapi_spec(tc)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        yield Finding("ERROR", f"{loc}.spec_file", f"cannot read the OpenAPI spec: {exc}")
+        return
+    loc = f"{loc}.spec"
+
+    version = spec.get("openapi")
+    if not _OPENAPI_VERSION_RE.fullmatch(str(version)):
+        supported = "AgentCore supports OpenAPI 3.0 and 3.1"
+        if version is None:
+            declared = f"Swagger {spec['swagger']} spec" if "swagger" in spec else "spec"
+            yield Finding("ERROR", loc, f"{declared} without an `openapi` version is rejected: {supported}")
+            # Not OpenAPI 3 structure; the checks below would mislead.
+            return
+        yield Finding("WARN", loc, f"OpenAPI {version} is not a supported version: {supported}")
+
+    missing = _operations_without_id(spec)
+    if missing:
+        yield Finding(
+            "ERROR",
+            loc,
+            f"operationId is required on every operation (it becomes the tool name) -- missing on {_listed(missing)}",
+        )
+
+    # Checked even when the local-only `base_url` overrides it: AgentCore only
+    # ever sees the spec.
+    servers = _list(spec.get("servers"))
+    problems = [_server_problem(s) for s in servers]
+    if None in problems:
+        usable = [s for s, problem in zip(servers, problems, strict=True) if problem is None]
+        if all(_is_private(s) for s in usable):
+            yield Finding(
+                "WARN",
+                f"{loc}.servers",
+                f"AgentCore blocks requests to private addresses: {_listed([repr(s['url']) for s in usable])}",
+            )
+    else:
+        why = _listed([p for p in problems if p]) if problems else "none declared"
+        hint = " (`base_url` is a local override and is not deployed)" if tc.base_url else ""
+        yield Finding(
+            "ERROR",
+            f"{loc}.servers",
+            f"AgentCore takes the endpoint from the spec, which needs an absolute https:// server URL: {why}{hint}",
+        )
+
+    for construct, paths in _OpenAPIScan(spec).found.items():
+        yield Finding(
+            "WARN",
+            loc,
+            f"{construct}: documented as unsupported for OpenAPI targets, the tool may not work on AWS "
+            f"-- at {_listed(paths)}",
+        )
 
 
 def preflight(cfg: GatewayConfig) -> list[Finding]:
@@ -135,9 +495,23 @@ def preflight(cfg: GatewayConfig) -> list[Finding]:
                 Finding(
                     "WARN",
                     f"{loc}.timeout_sec",
-                    f"{timeout:g}s exceeds the gateway invocation timeout of {_MAX_TIMEOUT_SEC:g}s (15 minutes)",
+                    f"{timeout:g}s exceeds the gateway invocation timeout of {_MAX_TIMEOUT_SEC:g}s "
+                    "(15 minutes, not adjustable): longer calls work locally but are cut off on AWS",
                 )
             )
+
+        if tc.type == "mcp" and tc.url and not _MCP_ENDPOINT_RE.fullmatch(tc.url):
+            findings.append(
+                Finding(
+                    "ERROR",
+                    f"{loc}.url",
+                    # The URL itself is not echoed: `${VAR}` may have put a secret in it.
+                    "MCP endpoint is rejected by CreateGatewayTarget: must match https://.*",
+                )
+            )
+
+        if tc.type == "openapi":
+            findings.extend(_openapi_findings(cfg, tc, loc))
 
         if tc.type == "smithy":
             # Hard documented limit (deploy rejected), so ERROR not WARN.
@@ -182,6 +556,11 @@ def preflight(cfg: GatewayConfig) -> list[Finding]:
                         f"{_MAX_TOOL_NAME_LEN}-character tool name limit",
                     )
                 )
+
+            # Mock tools are never deployed, so only real targets are held to
+            # SchemaDefinition.
+            if tc.type == "lambda":
+                findings.extend(_tool_schema_findings(tool, f"{loc}.tools[{tool.name}]"))
 
         # AgentCore's toolSchema.inlinePayload shape, measured as JSON.
         payload = [

@@ -135,26 +135,56 @@ Regenerate the file after upgrading (the schema tracks the config models).
 Check a config against **real AgentCore deploy constraints** — catches
 "worked locally, rejected by `CreateGateway`/`CreateGatewayTarget`" before
 you deploy. Config-only: no targets are constructed (no network, no
-subprocesses), so tool sets that only exist at runtime (OpenAPI specs,
-MCP/aws-gateway upstream catalogs) are not preflighted — only what the
-config declares.
+subprocesses), so tool sets that only exist at runtime (MCP/aws-gateway
+upstream catalogs) are not preflighted — only what the config declares or
+references as a local file (`tool_schema_file`, `spec_file`, `model_file`).
 
 ```bash
 lcgw preflight -c gateway.yaml [--strict]
 ```
 
-| Severity | Meaning | Checks |
+| Severity | Meaning |
+|---|---|
+| `ERROR` | hard validation — the deploy **will** be rejected, or the target ends up `FAILED` |
+| `WARN` | over a service quota, or a construct AWS documents as unsupported without saying that the deploy is rejected |
+| `NOTICE` | local-only constructs — nothing to deploy |
+
+| Applies to | `ERROR` | `WARN` |
 |---|---|---|
-| `ERROR` | hard API validation — the deploy **will** be rejected | gateway name pattern `([0-9a-zA-Z][-]?){1,48}`; target name pattern `([0-9a-zA-Z][-]?){1,100}` (underscores are NOT allowed, though they pass locally); empty tool descriptions (required by AgentCore's ToolDefinition); Smithy models over the 10 MB limit |
-| `WARN` | default service quotas — adjustable, may differ per account | >100 targets per gateway; >1000 tools per target; tool names >256 chars; inline tool-schema payload >1 MB per target; `timeout_sec` >900 s (15-minute invocation timeout) |
-| `NOTICE` | local-only constructs — nothing to deploy | `type: mock`, `type: aws-gateway`, and MCP targets in stdio `command` mode (url-mode MCP targets are deployable) |
+| gateway | name not matching `([0-9a-zA-Z][-]?){1,48}` | >100 targets |
+| every target | name not matching `([0-9a-zA-Z][-]?){1,100}` (underscores are NOT allowed, though they pass locally) | `timeout_sec` >900 s (the 15-minute invocation timeout, **not adjustable**) |
+| `lambda` | empty tool description; tool schemas beyond AgentCore's [SchemaDefinition](#lambda-tool-schemas) | >1000 tools; tool names >256 chars; inline tool-schema payload >1 MB |
+| `mcp` (`url` mode) | URL not matching `https://.*` | |
+| `openapi` | no `openapi` version (e.g. Swagger 2.0); an operation without `operationId`; no absolute `https://` URL in the spec's `servers` (`base_url` is a local override and does not count) | a version other than 3.0/3.1; only private server addresses; `oneOf`/`anyOf`/`allOf`, callbacks, links, webhooks, non-default parameter `style`/`explode`, media types other than JSON, XML and form data |
+| `smithy` | model over 10 MB | |
+
+`NOTICE` marks `type: mock`, `type: aws-gateway`, and MCP targets in stdio
+`command` mode; `mock` tools are still checked for descriptions and quotas,
+but not against `SchemaDefinition`. Quotas other than the invocation timeout are adjustable
+defaults and may differ per account.
+
+### Lambda tool schemas
+
+AgentCore's `SchemaDefinition` is a small subset of JSON Schema: `type`
+(required; one of `string`, `number`, `object`, `array`, `boolean`,
+`integer`), `description`, `properties`, `required` and `items`, with
+`object` at the top level. The local gateway accepts any JSON Schema, so
+`enum`, `default`, `additionalProperties`, `anyOf`, `$ref` or
+`type: [string, "null"]` work here and fail to deploy. Findings name the
+exact paths, grouped per tool:
+
+```
+ERROR  targets[demo].tools[convert]: unsupported JSON Schema keywords: enum; ... -- at inputSchema.properties.unit.enum
+```
 
 - Exit `1` if any ERROR; with `--strict`, also on any WARN; else `0`
   (`no findings` when clean).
-- Constraint sources (checked as of 2026-07; the WARN values are
-  account-adjustable defaults):
+- Constraint sources (checked as of 2026-12):
   [CreateGateway](https://docs.aws.amazon.com/bedrock-agentcore-control/latest/APIReference/API_CreateGateway.html),
   [CreateGatewayTarget](https://docs.aws.amazon.com/bedrock-agentcore-control/latest/APIReference/API_CreateGatewayTarget.html),
+  [SchemaDefinition](https://docs.aws.amazon.com/bedrock-agentcore-control/latest/APIReference/API_SchemaDefinition.html),
+  [McpServerTargetConfiguration](https://docs.aws.amazon.com/bedrock-agentcore-control/latest/APIReference/API_McpServerTargetConfiguration.html),
+  [OpenAPI targets](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-schema-openapi.html),
   [AgentCore quotas](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/bedrock-agentcore-limits.html).
 
 ## Exit codes
