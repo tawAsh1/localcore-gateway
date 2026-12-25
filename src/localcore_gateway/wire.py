@@ -31,12 +31,8 @@ class RequestCheckMiddleware:
         self.supported_versions = sorted(set(supported_versions or ()))
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or scope["path"] != self.path:
+        if scope["type"] != "http" or scope["path"] != self.path or scope["method"] != "POST":
             await self.app(scope, receive, send)
-            return
-        if scope["method"] != "POST":
-            error = self._version_error(scope) if scope["method"] in ("GET", "DELETE") else None
-            await (_refusal(None, error) if error else self.app)(scope, receive, send)
             return
 
         chunks: list[Message] = []
@@ -93,7 +89,7 @@ def _is_malformed(message: dict[str, Any]) -> bool:
     if message.get("method") != "tools/call":
         return False
     params = message.get("params")
-    return not isinstance(params, dict) or not isinstance(params.get("arguments", {}), dict)
+    return not isinstance(params, dict) or "name" not in params or not isinstance(params.get("arguments", {}), dict)
 
 
 def _refusal(message: Any, error: dict[str, Any]) -> JSONResponse:

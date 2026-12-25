@@ -50,7 +50,7 @@ return value  →  MCP tool result   (errors → MCP isError;
 | Lambda return → tool result: compact JSON text, or the MCP result the function returned | `lambda_target.lambda_outcome`, `GatewayTool.run` |
 | Malformed `tools/call` → HTTP 400; unknown names → JSON-RPC error `-32602` | `wire.RequestCheckMiddleware`; `gateway.GatewayServer` |
 | `outputSchema` in `tools/list` for MCP-server targets only | `Target.shows_output_schema` |
-| `tools/list` in pages of 30, ordered by name; `disableMcpListToolsPagination` | `gateway.GatewayServer`; `server.tools_page_size` (`0` = no paging) |
+| `tools/list` and the prompt and resource lists in pages of 30, ordered by name or URI; `disableMcpListToolsPagination` | `gateway.GatewayServer`; `server.tools_page_size` (`0` = no paging) |
 | `supportedVersions`: version negotiation, HTTP 400 for other versions | `wire.RequestCheckMiddleware`; `server.supported_versions`. Unset = all the SDK knows, unlike AWS |
 | `toolSchema.inlinePayload` | each `ToolSpec.input_schema` in config |
 | `exceptionLevel`: detailed errors plus `_meta.debug` with `DEBUG`, else a generic message | `server.exception_level`, applied in `GatewayTool` / `GatewayPrompt` / `GatewayResource`, after history and log got the detail. Default `DEBUG`, unlike AWS's API; see [configuration.md](configuration.md#exception_level--error-detail-for-clients-exceptionlevel) |
@@ -143,7 +143,7 @@ describes the behavior; this is how it is built.
 | `localcore_gateway.sigv4` | SigV4 outbound auth for OpenAPI, Smithy, MCP and aws-gateway targets (`aws` extra) |
 | `localcore_gateway.targets.base` | `Target` interface, `ToolDef`, `ToolOutcome` |
 | `localcore_gateway.targets.lambda_target` | AgentCore MCP ↔ Lambda translation |
-| `localcore_gateway.targets.openapi_target` | OpenAPI → MCP (FastMCP engine, verbatim `operationId` naming, outbound auth) |
+| `localcore_gateway.targets.openapi_target` | OpenAPI → MCP (schemas, requests and results in AWS's form, verbatim `operationId` naming, outbound auth) |
 | `localcore_gateway.targets.mcp_target` | MCP-passthrough: proxies another MCP server's tools, prompts, and resources (streamable HTTP, or local stdio as a convenience), verbatim remote names |
 | `localcore_gateway.targets.aws_gateway_target` | proxies a REAL deployed AgentCore Gateway (hybrid debugging): MCPTarget subclass, un-prefixed verbatim names, bearer/SigV4 auth |
 | `localcore_gateway.targets.mock_target` | mock target: config-declared tools with canned responses/errors (local-only, no AWS analog) |
@@ -201,9 +201,9 @@ describes the behavior; this is how it is built.
 - AgentCore's builtin semantic tool search
   (`x_amz_bedrock_agentcore_search`) is intentionally not implemented.
 - All four real target types are implemented — Lambda, OpenAPI, Smithy, and
-  MCP-passthrough (plus local-only mock targets). OpenAPI reuses FastMCP's
-  spec→HTTP engine but overrides naming to the verbatim `operationId` for
-  AgentCore fidelity; outbound auth is static API key (header/query),
+  MCP-passthrough (plus local-only mock targets). OpenAPI builds
+  tool schemas and requests itself, because AWS's differ from FastMCP's;
+  outbound auth is static API key (header/query),
   bearer or SigV4 (no OAuth 2LO). Smithy accepts any restJson1 model locally
   (AWS restricts custom models to AWS services), requires `base_url` (no
   endpoint rule sets), and simplifies timestamps to date-time strings.

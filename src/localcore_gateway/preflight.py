@@ -42,6 +42,7 @@ from urllib.parse import urlsplit
 import yaml
 
 from localcore_gateway.config import GatewayConfig, OpenAPITargetConfig, ToolSpec
+from localcore_gateway.targets.openapi_target import HTTP_METHODS, SUBSCHEMA_LISTS, SUBSCHEMA_MAPS, SUBSCHEMAS
 
 # --- CreateGateway / CreateGatewayTarget name patterns (hard validation) ---
 _GATEWAY_NAME_RE = re.compile(r"([0-9a-zA-Z][-]?){1,48}")
@@ -89,27 +90,10 @@ _LOCAL_ONLY_RULES: tuple[tuple[str, Callable[[Any], bool]], ...] = (
 # `securitySchemes` is on that list too but not reported: nearly every spec has
 # it, and auth is configured outside the spec here as on AWS.
 _OPENAPI_VERSION_RE = re.compile(r"3\.[01](\..*)?")
-_HTTP_METHODS = ("get", "put", "post", "delete", "options", "head", "patch", "trace")
 _OPENAPI_MEDIA_TYPES = frozenset(
     {"application/json", "application/xml", "multipart/form-data", "application/x-www-form-urlencoded"}
 )
 _COMPOSITION_KEYWORDS = ("oneOf", "anyOf", "allOf")
-# Where subschemas live inside a schema object. Everything else (`example`,
-# `default`, `enum`, extensions) is data, and must not be read as schema.
-_SUBSCHEMA_MAPS = ("properties", "patternProperties", "dependentSchemas", "$defs", "definitions")
-_SUBSCHEMA_LISTS = (*_COMPOSITION_KEYWORDS, "prefixItems")
-_SUBSCHEMAS = (
-    "items",
-    "additionalProperties",
-    "unevaluatedProperties",
-    "unevaluatedItems",
-    "propertyNames",
-    "contains",
-    "not",
-    "if",
-    "then",
-    "else",
-)
 # Default (style, explode) per parameter location; `explode` None = any value
 # (a query array is plain `form` serialization either way).
 _PARAM_DEFAULTS: dict[str, tuple[str, bool | None]] = {
@@ -290,7 +274,7 @@ class _OpenAPIScan:
     def _path_item(self, item: Any, path: str) -> None:
         item = _dict(item)
         self._parameters(item, path)
-        for method in _HTTP_METHODS:
+        for method in HTTP_METHODS:
             op = _dict(item.get(method))
             op_path = f"{path}.{method}"
             self._parameters(op, op_path)
@@ -340,13 +324,13 @@ class _OpenAPIScan:
         for keyword in _COMPOSITION_KEYWORDS:
             if keyword in schema:
                 self._add(keyword, f"{path}.{keyword}")
-        for keyword in _SUBSCHEMA_MAPS:
+        for keyword in SUBSCHEMA_MAPS:
             for name, sub in _dict(schema.get(keyword)).items():
                 self._schema(sub, f"{path}.{keyword}.{name}")
-        for keyword in _SUBSCHEMA_LISTS:
+        for keyword in SUBSCHEMA_LISTS:
             for i, sub in enumerate(_list(schema.get(keyword))):
                 self._schema(sub, f"{path}.{keyword}[{i}]")
-        for keyword in _SUBSCHEMAS:
+        for keyword in SUBSCHEMAS:
             self._schema(schema.get(keyword), f"{path}.{keyword}")
 
 
@@ -360,7 +344,7 @@ def _operations_without_id(spec: dict[str, Any]) -> list[str]:
             item = {**_dict(shared.get(ref.rsplit("/", 1)[1])), **item}
         missing += [
             f"{method.upper()} {path}"
-            for method in _HTTP_METHODS
+            for method in HTTP_METHODS
             if isinstance(item.get(method), dict) and not item[method].get("operationId")
         ]
     return missing

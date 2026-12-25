@@ -9,6 +9,7 @@ import logging
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import parse_qsl
 
@@ -29,7 +30,9 @@ from conftest import serve_asgi
 from localcore_gateway.app import _hide_query
 from localcore_gateway.config import GatewayConfig
 from localcore_gateway.gateway import build_targets
+from localcore_gateway.lambda_emu.base import InvokeResult
 from localcore_gateway.request_context import RequestMetadata, ResponseHeaders, use_request
+from localcore_gateway.targets.lambda_target import LambdaTarget
 from localcore_gateway.testing import serve_gateway
 from test_smithy_target import WEATHER_MODEL
 
@@ -332,8 +335,35 @@ def test_lambda_client_context_limit(tmp_path, caplog):
         assert _custom(gw.url, **{"x-trace": "a" * 3000})[HEADERS_KEY] == {"x-trace": "a" * 3000}
         result = _post(gw.url, "fn___ctx", **{"x-trace": "a" * 3500}).json()["result"]
     assert result["isError"]
-    assert result["content"][0]["text"].startswith("Invalid request to Lambda function")
+    text = (
+        "Invalid request to Lambda function local-function. Invalid parameter or request content. "
+        "Check your request parameters and retry."
+    )
+    assert result["content"] == [{"type": "text", "text": text}]
+    assert result["_meta"]["debug"]["text"] == text
     assert "aaaa" not in caplog.text + json.dumps(result)
+
+
+async def test_lambda_client_context_limit_counts_characters(tmp_path):
+    cfg = GatewayConfig.model_validate(_lambda(tmp_path))
+    target = LambdaTarget(cfg.targets[0], cfg)
+    sizes = []
+
+    def request(value: str) -> RequestMetadata:
+        return RequestMetadata(query=(("version", value),))
+
+    async def invoke(_event, client_context):
+        sizes.append(len(json.dumps({"custom": client_context}, ensure_ascii=False, separators=(",", ":"))))
+        return InvokeResult(payload="ok")
+
+    target._invoker = SimpleNamespace(invoke=invoke)
+    with use_request(request("")):
+        await target.call_tool("ctx", {})
+    room = 3583 - sizes[0]
+    for length, refused in ((room, False), (room + 1, True)):
+        with use_request(request("\u3042" * length)):
+            assert (await target.call_tool("ctx", {})).is_error is refused
+    assert sizes[-1] == 3583
 
 
 def test_lambda_json_string(tmp_path):

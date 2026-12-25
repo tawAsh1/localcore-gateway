@@ -6,9 +6,10 @@ from typing import Any
 
 import httpx
 import pytest
-from fastmcp import Client
+from fastmcp import Client, FastMCP
 from pydantic import ValidationError
 
+from conftest import serve_asgi
 from localcore_gateway.config import GatewayConfig, load_config
 from localcore_gateway.testing import serve_gateway
 
@@ -59,13 +60,13 @@ def test_initialize_negotiates_a_supported_version(supported, requested, negotia
         assert _initialize(gw.url, requested, mcp_protocol_version="bogus")["protocolVersion"] == negotiated
 
 
-def _unsupported(requested: str, supported: list[str], request_id: int | None = 7) -> dict[str, Any]:
+def _unsupported(requested: str, supported: list[str]) -> dict[str, Any]:
     error = {
         "code": -32600,
         "message": f"Unsupported protocol version: {requested}",
         "data": {"requested": requested, "supported": supported},
     }
-    return {"jsonrpc": "2.0", "id": request_id, "error": error}
+    return {"jsonrpc": "2.0", "id": 7, "error": error}
 
 
 def test_unsupported_version_header_is_http_400():
@@ -74,9 +75,6 @@ def test_unsupported_version_header_is_http_400():
         for headers, requested in (({"mcp_protocol_version": "2024-11-05"}, "2024-11-05"), ({}, V1)):
             r = _post(gw.url, "tools/list", **headers)
             assert (r.status_code, r.json()) == (400, _unsupported(requested, [V2, V3]))
-        for method in ("GET", "DELETE"):
-            r = httpx.request(method, gw.url, headers=ACCEPT)
-            assert (r.status_code, r.json()) == (400, _unsupported(V1, [V2, V3], None))
 
 
 def test_missing_version_header_counts_as_2025_03_26():
@@ -135,6 +133,45 @@ def test_tools_are_paged_in_name_order(server, count, sizes):
         pages = _pages(gw.url)
     assert [len(p) for p in pages] == sizes
     assert [name for page in pages for name in page] == [f"m___t{i:02}" for i in range(count)]
+
+
+def test_prompts_and_resources_are_paged_too():
+    srv = FastMCP("up")
+    for i in range(3, 0, -1):
+        srv.prompt(lambda: "p", name=f"p{i}")
+        srv.resource(f"x://r{i}", title=f"R {i}", mime_type="text/csv", name="r")(lambda: "r")
+        srv.resource(f"x://t{i}/{{n}}", description="d", name="t")(lambda n: n)
+    with (
+        serve_asgi(srv.http_app(path="/mcp")) as base,
+        serve_gateway(
+            {
+                "server": {"stateless": True, "tools_page_size": 2},
+                "targets": [{"type": "mcp", "name": "up", "url": f"{base}/mcp"}],
+            }
+        ) as gw,
+    ):
+        for method, kind, key, names in (
+            ("prompts/list", "prompts", "name", ["up___p1", "up___p2", "up___p3"]),
+            ("resources/list", "resources", "uri", ["x://r1", "x://r2", "x://r3"]),
+            ("resources/templates/list", "resourceTemplates", "uriTemplate", [f"x://t{i}/{{n}}" for i in (1, 2, 3)]),
+        ):
+            first = _post(gw.url, method).json()["result"]
+            second = _post(gw.url, method, {"cursor": first["nextCursor"]}).json()["result"]
+            assert "nextCursor" not in second
+            assert [[e[key] for e in page[kind]] for page in (first, second)] == [names[:2], names[2:]]
+            assert _post(gw.url, method, {"cursor": "bogus"}).json()["error"]["code"] == -32602
+            if kind == "prompts":
+                assert first[kind][0]["description"] == ""
+            else:  # the upstream's name is replaced by the URI
+                assert [e["name"] for e in first[kind]] == names[:2]
+                assert first[kind][0]["description"] == ("" if kind == "resources" else "d")
+                if kind == "resources":
+                    assert (first[kind][0]["title"], first[kind][0]["mimeType"]) == ("R 1", "text/csv")
+
+
+def test_only_the_capabilities_aws_has_are_advertised():
+    with _serve() as gw:
+        assert set(_initialize(gw.url, V3)["capabilities"]) <= {"tools", "prompts", "resources"}
 
 
 @pytest.mark.parametrize(

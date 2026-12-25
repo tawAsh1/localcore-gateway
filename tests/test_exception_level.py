@@ -88,7 +88,7 @@ def _failing(kind: str, tmp_path):
         srv = FastMCP("up")
         srv.tool(lambda: "ok", name="f")
         with serve_asgi(failing_calls(srv.http_app(path="/mcp"), 500)) as base:
-            yield {"type": "mcp", "name": "t", "url": f"{base}/mcp"}, "t___f", {}, "500 Internal Server Error"
+            yield {"type": "mcp", "name": "t", "url": f"{base}/mcp"}, "t___f", {}, "statusCode=500"
 
 
 KINDS = ["lambda", "lambda-unreachable", "mock", "openapi", "smithy", "mcp"]
@@ -108,12 +108,16 @@ def test_gateway_failure(kind, level, tmp_path, caplog):
         result = _call(gw.url, tool, args)["result"]
         record = _history(gw)[-1]
 
-    if level == "NONE":
+    if kind == "mcp":  # an McpException: what the upstream answered is never hidden
+        assert detail in result["content"][0]["text"]
+        assert "_meta" not in result
+    elif level == "NONE":
         assert result == {"content": [{"type": "text", "text": GENERIC}], "isError": True}
     else:
         [block] = result["content"]
         assert detail in block["text"]
-        assert result == {"content": [block], "_meta": {"debug": block}, "isError": True}
+        meta = {} if kind == "openapi" else {"_meta": {"debug": block}}  # its server errors come without
+        assert result == {"content": [block], **meta, "isError": True}
     # The developer's side keeps the detail at both levels.
     assert record["is_error"]
     assert detail in record["payload"]
@@ -279,7 +283,10 @@ def test_unreachable_upstream_for_prompts_and_resources(level, method, params, c
         state["status"] = status
         with caplog.at_level(logging.INFO, logger="lcgw"):
             error = _rpc(gw.url, method, params)["error"]
-    if level == "NONE":
+    if connected:  # the upstream's own answer to the request
+        assert error["code"] == -32603
+        assert f"statusCode={status}" in error["message"]
+    elif level == "NONE":
         assert error == {"code": -32603, "message": GENERIC}
         assert any("failed: " in r.getMessage() for r in caplog.records if r.name == "lcgw")
     else:

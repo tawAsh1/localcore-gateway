@@ -26,13 +26,14 @@ from collections.abc import Callable, Iterator
 from typing import Any, Literal
 
 import jsonschema
+import mcp.types as mt
 from fastmcp import FastMCP
 from fastmcp.exceptions import FastMCPError, NotFoundError
 from fastmcp.prompts import Message, Prompt, PromptArgument, PromptResult
 from fastmcp.resources import Resource, ResourceContent, ResourceResult, ResourceTemplate
 from fastmcp.tools import Tool, ToolResult
 from mcp.shared.exceptions import McpError, UrlElicitationRequiredError
-from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, ErrorData, ListToolsRequest, ListToolsResult
+from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, ErrorData
 from mcp.types import Tool as MCPTool
 from pydantic import AnyUrl
 from pydantic.json_schema import SkipJsonSchema
@@ -69,10 +70,12 @@ def error_text(payload: Any) -> str:
     return payload if isinstance(payload, str) else _to_json(payload)
 
 
-def _to_error_result(text: str, level: str) -> ToolResult:
+def _to_error_result(text: str, level: str, debug_meta: bool) -> ToolResult:
     """A failure the gateway reports itself, in AWS's form for the exception level."""
     if level == "NONE":
         return ToolResult(content=GENERIC_ERROR, is_error=True)
+    if not debug_meta:
+        return ToolResult(content=text, is_error=True)
     return ToolResult(content=text, meta={"debug": {"type": "text", "text": text}}, is_error=True)
 
 
@@ -125,12 +128,12 @@ def _unknown_name(name: str) -> ErrorData:
     return ErrorData(code=INVALID_PARAMS, message=f"Unknown tool: {name}")
 
 
-def _cursor(last_tool: str) -> str:
+def _cursor(last: str) -> str:
     """Opaque to clients. A name, unlike an offset, stays right when a sync changes the catalog."""
-    return base64.urlsafe_b64encode(json.dumps({"after": last_tool}).encode()).decode()
+    return base64.urlsafe_b64encode(json.dumps({"after": last}).encode()).decode()
 
 
-def _cursor_tool(cursor: str) -> str:
+def _after(cursor: str) -> str:
     try:
         after = json.loads(base64.b64decode(cursor, altchars=b"-_", validate=True))["after"]
         if isinstance(after, str):
@@ -141,24 +144,55 @@ def _cursor_tool(cursor: str) -> str:
 
 
 class GatewayServer(FastMCP):
-    """FastMCP with AgentCore's tool paging and its answers to requests that no target handles."""
+    """FastMCP with AgentCore's paging and capabilities, and its answers to requests that no target handles."""
 
     def __init__(self, *args: Any, tools_page_size: int, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self._tools_page_size = tools_page_size  # 0: no paging
+        self._page_size = tools_page_size  # 0: no paging
+        sdk_server: Any = self._mcp_server
+        capabilities = sdk_server.get_capabilities
 
-    # Not fastmcp's list_page_size: that one also pages prompts and resources.
-    async def _list_tools_mcp(self, request: ListToolsRequest) -> ListToolsResult:
-        result = await super()._list_tools_mcp(request)
-        tools = sorted(result.tools, key=lambda t: t.name)
+        def advertised(*args: Any) -> mt.ServerCapabilities:
+            # AWS has none of what fastmcp adds: logging, tasks, MCP Apps. The handlers stay.
+            found = capabilities(*args)
+            return mt.ServerCapabilities(prompts=found.prompts, resources=found.resources, tools=found.tools)
+
+        sdk_server.get_capabilities = advertised
+
+    # Not fastmcp's list_page_size: its order and cursors differ.
+    def _page(self, request: Any, items: list[Any], key: Callable[[Any], str]) -> tuple[list[Any], str | None]:
+        """One page of a list, in AWS's order, and the cursor of the next."""
+        items = sorted(items, key=key)
         if request is None:  # the MCP SDK filling its tool cache: it needs them all
-            return ListToolsResult(tools=tools)
+            return items, None
         cursor = request.params.cursor if request.params else None
         if cursor is not None:
-            after = _cursor_tool(cursor)
-            tools = [t for t in tools if t.name > after]
-        page = tools[: self._tools_page_size or None]
-        return ListToolsResult(tools=page, nextCursor=_cursor(page[-1].name) if len(page) < len(tools) else None)
+            after = _after(cursor)
+            items = [i for i in items if key(i) > after]
+        page = items[: self._page_size or None]
+        return page, _cursor(key(page[-1])) if len(page) < len(items) else None
+
+    # The MCP SDK reads the annotations of these four.
+    async def _list_tools_mcp(self, request: mt.ListToolsRequest) -> mt.ListToolsResult:
+        page, cursor = self._page(request, (await super()._list_tools_mcp(None)).tools, lambda t: t.name)
+        return mt.ListToolsResult(tools=page, nextCursor=cursor)
+
+    async def _list_prompts_mcp(self, request: mt.ListPromptsRequest) -> mt.ListPromptsResult:
+        everything = await super()._list_prompts_mcp(mt.ListPromptsRequest())
+        page, cursor = self._page(request, everything.prompts, lambda p: p.name)
+        return mt.ListPromptsResult(prompts=page, nextCursor=cursor)
+
+    async def _list_resources_mcp(self, request: mt.ListResourcesRequest) -> mt.ListResourcesResult:
+        everything = await super()._list_resources_mcp(mt.ListResourcesRequest())
+        page, cursor = self._page(request, everything.resources, lambda r: str(r.uri))
+        return mt.ListResourcesResult(resources=page, nextCursor=cursor)
+
+    async def _list_resource_templates_mcp(
+        self, request: mt.ListResourceTemplatesRequest
+    ) -> mt.ListResourceTemplatesResult:
+        everything = await super()._list_resource_templates_mcp(mt.ListResourceTemplatesRequest())
+        page, cursor = self._page(request, everything.resourceTemplates, lambda t: t.uriTemplate)
+        return mt.ListResourceTemplatesResult(resourceTemplates=page, nextCursor=cursor)
 
     async def _call_tool_mcp(self, key: str, arguments: dict[str, Any]) -> Any:
         try:
@@ -253,9 +287,8 @@ class GatewayTool(Tool):
         if outcome.is_error and outcome.mcp_result is None:
             text = error_text(outcome.payload)
             log.warning("%s failed: %s", self.name, text)
-            if outcome.always_shown:
-                return ToolResult(content=text, is_error=True)
-            return _to_error_result(text, self.exception_level)
+            level = "DEBUG" if outcome.always_shown else self.exception_level
+            return _to_error_result(text, level, outcome.debug_meta and not outcome.always_shown)
         # The MCP SDK's wire layer independently hard-errors on
         # output-schema violations -- but only when the result flows as a
         # (content, structured) tuple; a full CallToolResult (meta set)
@@ -391,7 +424,7 @@ def _make_resource_dispatch(target: Target):
 def _make_gateway_prompt(target: Target, pd: PromptDef, exception_level: ExceptionLevel) -> GatewayPrompt:
     return GatewayPrompt(
         name=full_name(target, pd.name),
-        description=pd.description or None,
+        description=pd.description,
         arguments=[PromptArgument(**a) for a in pd.arguments],
         dispatch=_make_prompt_dispatch(target, pd.name),
         exception_level=exception_level,
@@ -404,8 +437,9 @@ def _register_resource(mcp: FastMCP, target: Target, rd: ResourceDef, exception_
         mcp.add_template(
             GatewayResourceTemplate(
                 uri_template=rd.uri,
-                name=rd.name,
-                description=rd.description or None,
+                name=rd.uri,
+                title=rd.title,
+                description=rd.description,
                 mime_type=rd.mime_type,
                 parameters={},  # remote templates carry no local schema (fastmcp precedent)
                 dispatch=dispatch,
@@ -416,8 +450,9 @@ def _register_resource(mcp: FastMCP, target: Target, rd: ResourceDef, exception_
         mcp.add_resource(
             GatewayResource(
                 uri=rd.uri,
-                name=rd.name,
-                description=rd.description or None,
+                name=rd.uri,
+                title=rd.title,
+                description=rd.description,
                 mime_type=rd.mime_type,
                 dispatch=dispatch,
                 exception_level=exception_level,

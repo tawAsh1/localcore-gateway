@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from mcp.types import CallToolResult, ElicitRequestURLParams, Icon, ToolAnnotations
+from pydantic import ValidationError
 
 # AgentCore Gateway tool-name convention: <target>___<tool>. Kept here (the
 # leaf module) so both the gateway and targets can use it without a cycle.
@@ -21,7 +22,7 @@ class ToolDef:
     """A tool a target exposes (becomes one MCP tool)."""
 
     name: str
-    description: str
+    description: str | None
     input_schema: dict[str, Any]
     output_schema: dict[str, Any] | None = None
     # Descriptive metadata an upstream MCP server declared; exposed verbatim.
@@ -46,13 +47,14 @@ class ResourceDef:
     """A resource a target exposes -- MCP targets only.
 
     ``uri`` is the concrete URI, or the URI template when ``template`` is
-    True. Exposed verbatim (URIs must not be prefixed).
+    True. Exposed verbatim (URIs must not be prefixed), and also as the
+    name: AWS does not show the upstream's.
     """
 
     uri: str
-    name: str
     description: str
     mime_type: str
+    title: str | None = None
     template: bool = False
 
 
@@ -69,12 +71,32 @@ class ToolOutcome:
     is_error: bool = False
     # The error text goes to the client as is, whatever `exception_level` says.
     always_shown: bool = False
+    # Whether `_meta.debug` repeats the error text. AWS leaves it out for some errors.
+    debug_meta: bool = True
     logs: list[str] = field(default_factory=list)
     # The upstream's own result (success or isError), sent on verbatim.
     mcp_result: CallToolResult | None = None
     # The upstream demands a URL elicitation: answered with JSON-RPC error
     # -32042 instead of a tool result.
     url_elicitation: ElicitRequestURLParams | None = None
+
+
+def data_outcome(payload: Any, logs: list[str] | None = None) -> ToolOutcome:
+    """What a function's return value or an API's answer becomes: an MCP result if it looks like one, else data."""
+    logs = logs or []
+    if not isinstance(payload, dict) or not isinstance(payload.get("content"), list):
+        return ToolOutcome(payload=payload, logs=logs)
+    try:
+        result = CallToolResult.model_validate(payload)
+    except ValidationError as exc:
+        # AWS sends these on, and it is the client that fails to read them.
+        problems = "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors()[:3])
+        return ToolOutcome(
+            payload={"errorType": "InvalidToolResult", "errorMessage": f"returned an invalid MCP result: {problems}"},
+            is_error=True,
+            logs=logs,
+        )
+    return ToolOutcome(payload=payload, is_error=result.isError, logs=logs, mcp_result=result)
 
 
 class Target(abc.ABC):

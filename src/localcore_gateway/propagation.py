@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextvars import ContextVar, Token
 from typing import Any, Self
 from urllib.parse import quote
@@ -150,6 +150,9 @@ def active_exchange() -> Exchange | None:
     return _active.get()
 
 
+Adapt = Callable[[httpx.Request, httpx.Response], Awaitable[httpx.Response]]
+
+
 class _Transport(httpx.AsyncBaseTransport):
     """Applies the exchange, then signs, on requests to the target's own origin."""
 
@@ -160,12 +163,15 @@ class _Transport(httpx.AsyncBaseTransport):
         find: Callable[[httpx.Request], Exchange | None],
         signer: httpx.Auth | None,
         skip: frozenset[str],
+        adapt: Adapt | None,
     ) -> None:
         self._inner, self._origin, self._find, self._signer, self._skip = inner, origin, find, signer, skip
+        self._adapt = adapt
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         if _origin(request.url) != self._origin:  # redirected elsewhere
             return await self._inner.handle_async_request(request)
+        sent = request  # the client's own: its body can still be read
         exchange = self._find(request)
         if exchange is not None:
             request = exchange.apply(request, self._skip)
@@ -179,7 +185,7 @@ class _Transport(httpx.AsyncBaseTransport):
             if exchange.headers or exchange.query or exchange.authorization is not None:
                 # Set for this caller: the shared client must not send it with other callers' requests.
                 response.headers.pop("set-cookie", None)
-        return response
+        return response if self._adapt is None else await self._adapt(sent, response)
 
     async def aclose(self) -> None:
         await self._inner.aclose()
@@ -196,16 +202,18 @@ def instrument(
     find: Callable[[httpx.Request], Exchange | None] = lambda _request: active_exchange(),
     signer: httpx.Auth | None = None,
     skip: frozenset[str] = frozenset(),
+    adapt: Adapt | None = None,
 ) -> httpx.AsyncClient:
     """Make ``client`` propagate the exchange ``find`` returns for each request.
 
     ``signer`` signs the request as sent, propagated values included; as the
-    client's own ``auth`` it would run too early.
+    client's own ``auth`` it would run too early. ``adapt`` may replace the
+    response the client gets to see.
     """
     origin = _origin(httpx.URL(base_url))
 
     def wrap(inner: httpx.AsyncBaseTransport) -> httpx.AsyncBaseTransport:
-        return _Transport(inner, origin, find, signer, skip)
+        return _Transport(inner, origin, find, signer, skip, adapt)
 
     # Wrapped in place: passing `transport=` to the client instead would make
     # httpx ignore the proxy environment variables.

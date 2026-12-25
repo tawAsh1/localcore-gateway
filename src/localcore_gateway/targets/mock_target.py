@@ -14,8 +14,7 @@ from __future__ import annotations
 from typing import Any
 
 from localcore_gateway.config import MockTargetConfig
-from localcore_gateway.targets.base import Target, ToolDef, ToolOutcome
-from localcore_gateway.targets.lambda_target import lambda_outcome
+from localcore_gateway.targets.base import Target, ToolDef, ToolOutcome, data_outcome
 
 
 class MockTarget(Target):
@@ -53,4 +52,4 @@ class MockTarget(Target):
                 payload={"errorMessage": spec.error.message, "errorType": spec.error.type},
                 is_error=True,
             )
-        return lambda_outcome(spec.response)
+        return data_outcome(spec.response)
