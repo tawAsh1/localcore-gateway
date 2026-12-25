@@ -58,6 +58,9 @@ is for the *Runtime*, not the Gateway). This fills that gap.
   (AgentCore's `metadataConfiguration`) of client request headers and query
   parameters to send on to the target, and of response headers to return.
   Nothing is forwarded by default.
+- **Error detail** — `server.exception_level` (AgentCore's `exceptionLevel`):
+  full errors plus `_meta.debug`, or the generic message AWS sends when
+  debugging is off. Unlike AWS's API, the default is `DEBUG`.
 - **Target re-sync** — `lcgw sync` is the `SynchronizeGatewayTargets` analog:
   MCP targets re-discover their upstream catalog on a running gateway, no
   restart (synchronous, unlike AWS's async 202-style API). Plus a dev-loop

@@ -7,7 +7,6 @@ import json
 
 import httpx
 import pytest
-from fastmcp.exceptions import ToolError
 
 from localcore_gateway import __main__ as cli
 from localcore_gateway.config import GatewayConfig, LambdaFunctionConfig
@@ -106,8 +105,9 @@ async def test_init_failure_is_recorded_in_history(tmp_path):
         ),
         history,
     )
-    with pytest.raises(ToolError, match="handler init failed: ImportError: nope"):
-        await mcp.call_tool("d___t", {})
+    result = await mcp.call_tool("d___t", {})
+    assert result.is_error
+    assert "handler init failed: ImportError: nope" in result.content[0].text
     records, _next = history.since(0)
     assert [r["is_error"] for r in records] == [True]
 

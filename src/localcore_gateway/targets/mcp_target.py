@@ -373,7 +373,11 @@ class MCPTarget(Target):
                     elicitation_handler=self._forward_elicitation,
                     sampling_handler=self._forward_sampling,
                 )
-                await client.__aenter__()  # held open across calls; closed in aclose()
+                try:
+                    await client.__aenter__()  # held open across calls; closed in aclose()
+                except McpError as exc:
+                    # Not the upstream's answer to the caller's request, which an McpError stands for.
+                    raise RuntimeError(f"Client failed to connect: {exc}") from exc
                 self._client = client
             return self._client
 

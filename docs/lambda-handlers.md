@@ -136,6 +136,10 @@ A raised exception produces the Lambda error envelope:
 {"errorMessage": "...", "errorType": "RuntimeError", "stackTrace": ["..."]}
 ```
 
+The client gets it as is, or a generic message with
+[`server.exception_level: NONE`](configuration.md#exception_level--error-detail-for-clients-exceptionlevel)
+(what AWS sends unless `exceptionLevel` is `DEBUG`).
+
 `print()` / stdout / stderr from the handler is captured and emitted in
 CloudWatch-style framing on the gateway console:
 

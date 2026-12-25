@@ -631,6 +631,12 @@ class ServerConfig(BaseModel):
         "off (default) = faithful (the real gateway does not validate); warn = pass through "
         "but log + flag the invocation record; error = return a ContractViolation error.",
     )
+    exception_level: Literal["DEBUG", "NONE"] = Field(
+        default="DEBUG",
+        description="Detail of the errors clients get (AgentCore `exceptionLevel`). DEBUG (default) = the full "
+        "error, also in `_meta.debug`; NONE = AWS's API default (field omitted): a generic message, with the "
+        "detail only in the gateway's log and invocation history.",
+    )
 
 
 class GatewayConfig(BaseModel):
