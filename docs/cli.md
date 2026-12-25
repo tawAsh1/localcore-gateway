@@ -162,7 +162,7 @@ lcgw preflight -c gateway.yaml [--strict]
 | `lambda` | empty tool description; tool schemas beyond AgentCore's [SchemaDefinition](#lambda-tool-schemas) | >1000 tools; tool names >256 chars; inline tool-schema payload >1 MB; a top-level schema type other than `object` |
 | `mcp` (`url` mode) | URL not matching `https://.*` | |
 | `openapi` | no `openapi` version (e.g. Swagger 2.0); an operation without `operationId`; no absolute `https://` URL in the spec's `servers` (`base_url` is a local override and does not count) | a version other than 3.0/3.1; only private server addresses; `oneOf`/`anyOf`/`allOf`, callbacks, links, webhooks, non-default parameter `style`/`explode`, media types other than JSON, XML and form data |
-| `smithy` | model over 10 MB | |
+| `smithy` | model over 10 MB or unreadable, service namespace not `com.amazonaws.*` | operations whose requests [differ on AWS](aws-observed-behavior.md#smithy-targets) |
 
 `NOTICE` marks `type: mock`, `type: aws-gateway`, and MCP targets in stdio
 `command` mode, and a missing `server.supported_versions`: a gateway created

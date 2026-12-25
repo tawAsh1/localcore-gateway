@@ -238,10 +238,10 @@ async def test_smithy_list_and_prefix_headers():
     assert req.content == b""
 
 
-async def test_smithy_json_name_round_trip():
+async def test_smithy_json_name_in_requests_only():
     members = {"fooBar": _m(STR, jsonName="foo_bar"), "items": _m("e#Inners")}
     member_form = {"fooBar": "x", "items": [{"innerName": "y"}]}
     wire_form = {"foo_bar": "x", "items": [{"inner_name": "y"}]}
     req, payload = await _smithy("/a", members, member_form, reply=wire_form, output=members)
     assert json.loads(req.content) == wire_form
-    assert payload == member_form
+    assert payload == wire_form  # as on AWS, response keys stay as received

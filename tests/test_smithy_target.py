@@ -4,9 +4,11 @@ import json
 import sys
 from collections.abc import Iterator
 
+import httpx
 import pytest
 from botocore.credentials import Credentials
 from fastmcp import Client
+from starlette.responses import Response
 
 from conftest import serve_asgi
 from localcore_gateway.config import GatewayConfig
@@ -155,11 +157,12 @@ async def test_discovery_naming_and_schemas():
         assert "weather___GetCurrentWeather" in tools
         schema = tools["weather___GetCurrentWeather"].inputSchema
         assert schema["required"] == ["location"]
+        assert tools["weather___GetCurrentWeather"].description == "Get current weather."
+        assert tools["weather___CreateReport"].description is None
         assert schema["properties"]["location"]["description"] == "City name."
         assert schema["properties"]["units"] == {
             "type": "string",
             "enum": ["celsius", "fahrenheit"],
-            "default": "celsius",
         }
         assert tools["weather___GetCurrentWeather"].outputSchema is None  # results have no structured content
         [td] = [t for t in targets[0].list_tools() if t.name == "GetCurrentWeather"]
@@ -206,18 +209,31 @@ async def test_post_operation_binds_label_header_and_body(spy):
         await tgt.aclose()
 
 
-async def test_non_2xx_maps_to_error_envelope(spy):
-    base, state = spy
-    state["status"] = 503
-    state["body"] = {"message": "downstream unavailable"}
-    tgt = _target(base)
-    try:
-        out = await tgt.call_tool("GetCurrentWeather", {"location": "x"})
-        assert out.is_error
-        assert out.payload["errorType"] == "HttpError"
-        assert "HTTP 503" in out.payload["errorMessage"]
-    finally:
-        await tgt.aclose()
+@pytest.mark.parametrize(
+    ("status", "body", "kind", "message"),
+    [
+        (400, '{"message": "why"}', "UnknownError", "why"),
+        (503, '{"message": "why"}', "UnknownError", "why"),
+        (500, "<p>", "<p>", "<p>"),
+        (500, "", "UnknownError", "Unknown error"),
+        (302, "", "UnknownError", "Unknown error"),
+    ],
+)
+def test_http_errors(status, body, kind, message):
+    async def app(scope, receive, send):
+        if scope["type"] == "http":
+            await Response(body, status_code=status)(scope, receive, send)
+
+    with serve_asgi(app) as base:
+        target = {"type": "smithy", "name": "weather", "model": WEATHER_MODEL, "base_url": base}
+        with serve_gateway({"server": {"stateless": True}, "targets": [target]}) as gw:
+            params = {"name": "weather___GetCurrentWeather", "arguments": {"location": "x"}}
+            call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
+            result = httpx.post(gw.url, json=call, timeout=20).json()["result"]
+    error = {"errorType": kind, "errorMessage": message, "statusCode": status}
+    error |= {"service": "weather", "operation": "GetCurrentWeather"}
+    text = f"DependencyFailedException - {json.dumps(error, separators=(',', ':'))}"
+    assert result == {"content": [{"type": "text", "text": text}], "isError": True}
 
 
 async def test_unknown_tool_mapping(spy):
@@ -289,7 +305,7 @@ def test_schema_conversion_composites():
     assert props["tags"] == {"type": "array", "items": {"type": "string"}}
     assert props["attrs"] == {"type": "object", "additionalProperties": {"type": "integer"}}
     assert props["when"] == {"type": "string", "format": "date-time"}
-    assert props["data"] == {"type": "string", "contentEncoding": "base64"}
+    assert props["data"] == {"type": "string"}
 
 
 def test_schema_conversion_recursive_shape_is_safe():
@@ -307,14 +323,67 @@ def test_schema_conversion_recursive_shape_is_safe():
     assert node["properties"]["next"] == {}  # recursion collapses to a bare schema
 
 
-def test_union_shape_rejected():
-    with pytest.raises(ValueError, match="unsupported type 'union'"):
-        _input_schema(
-            {
-                "x#Input": {"type": "structure", "members": {"choice": {"target": "x#Choice"}}},
-                "x#Choice": {"type": "union", "members": {"a": {"target": "smithy.api#String"}}},
-            }
-        )
+async def _body_sent(spy, shapes: dict, arguments: dict) -> tuple[dict, str]:
+    """(tool schema, request body)"""
+    base, state = spy
+    target = {"type": "smithy", "name": "t", "model": _model_with(shapes), "base_url": base}
+    gw = GatewayConfig.model_validate({"targets": [target]})
+    tgt = SmithyTarget(gw.targets[0], gw)
+    try:
+        assert not (await tgt.call_tool("Op", arguments)).is_error
+    finally:
+        await tgt.aclose()
+    return tgt.list_tools()[0].input_schema, state["requests"][-1]["body"]
+
+
+async def test_unions_are_accepted(spy):
+    shapes = {
+        "x#Input": {"type": "structure", "members": {"choice": {"target": "x#Choice"}}},
+        "x#Choice": {
+            "type": "union",
+            "members": {"a": {"target": "smithy.api#String", "traits": {"smithy.api#jsonName": "A"}}},
+        },
+    }
+    schema, body = await _body_sent(spy, shapes, {"choice": {"a": "x"}})
+    assert schema["properties"] == {"choice": {}}
+    assert json.loads(body) == {"choice": {"A": "x"}}
+
+
+async def test_payload_structure_is_flattened(spy):
+    required = {"smithy.api#required": {}}
+    shapes = {
+        "x#Input": {
+            "type": "structure",
+            "members": {
+                "cfg": {"target": "x#Cfg", "traits": {"smithy.api#httpPayload": {}, **required}},
+                "h": {"target": "smithy.api#String", "traits": {"smithy.api#httpHeader": "x-h", **required}},
+            },
+        },
+        "x#Cfg": {
+            "type": "structure",
+            "members": {
+                "a": {"target": "smithy.api#String", "traits": required},
+                "b": {"target": "smithy.api#String"},
+            },
+        },
+    }
+    schema, body = await _body_sent(spy, shapes, {"h": "1", "a": "x"})
+    assert set(schema["properties"]) == {"h", "a", "b"}
+    assert schema["required"] == ["h", "a"]
+    assert json.loads(body) == {"a": "x"}
+    assert (await _body_sent(spy, shapes, {"cfg": {"a": "x"}}))[1] == "{}"
+
+
+async def test_query_params_map_is_not_advertised():
+    params = {"target": "x#Map", "traits": {"smithy.api#httpQueryParams": {}, "smithy.api#required": {}}}
+    strings = {"target": "smithy.api#String"}
+    schema = _input_schema(
+        {
+            "x#Input": {"type": "structure", "members": {"params": params, "a": strings}},
+            "x#Map": {"type": "map", "key": strings, "value": strings},
+        }
+    )
+    assert schema == {"type": "object", "properties": {"a": {"type": "string"}}}
 
 
 def test_streaming_operation_rejected():
@@ -442,19 +511,64 @@ async def test_sigv4_signs_for_the_configured_service(spy, monkeypatch):
 # --- preflight ---
 
 
+def _aws(model: dict) -> dict:
+    return json.loads(json.dumps(model).replace("example.weather#", "com.amazonaws.weather#"))
+
+
+def test_preflight_refused_namespace():
+    target = {"type": "smithy", "name": "weather", "model": WEATHER_MODEL, "base_url": "http://h"}
+    findings = preflight(GatewayConfig.model_validate({"targets": [target]}))
+    [finding] = [f for f in findings if f.severity == "ERROR"]
+    assert "'example.weather'" in finding.message
+
+
+@pytest.mark.parametrize(
+    ("member", "differs"),
+    [
+        ({"traits": {"smithy.api#httpQuery": "m"}}, False),
+        ({"traits": {"smithy.api#httpQuery": "other"}}, True),
+        ({"traits": {"smithy.api#httpHeader": "x-m"}}, False),
+        ({"target": "x#Map", "traits": {"smithy.api#httpPrefixHeaders": "x-"}}, True),
+        ({"target": "x#Map", "traits": {"smithy.api#httpQueryParams": {}}}, True),
+        ({"traits": {"smithy.api#jsonName": "other"}}, True),
+        ({"target": "x#List"}, True),
+        ({}, False),
+    ],
+    ids=["query", "query-name", "header", "prefix", "query-map", "json-name", "nested-json-name", "body"],
+)
+def test_preflight_names_operations_aws_sends_differently(member, differs):
+    string = {"target": "smithy.api#String"}
+    model = _model_with(
+        {
+            "x#Input": {"type": "structure", "members": {"m": {**string, **member}}},
+            "x#Map": {"type": "map", "key": string, "value": string},
+            "x#List": {"type": "list", "member": {"target": "x#Item"}},
+            "x#Item": {
+                "type": "structure",
+                "members": {"k": {**string, "traits": {"smithy.api#jsonName": "K"}}, "again": {"target": "x#List"}},
+            },
+        }
+    )
+    target = {"type": "smithy", "name": "t", "model": model, "base_url": "http://h"}
+    findings = [f for f in preflight(GatewayConfig.model_validate({"targets": [target]})) if f.severity == "WARN"]
+    assert [f.message.rsplit(" -- ", 1)[1] for f in findings] == (["Op"] if differs else [])
+
+
 def test_preflight_smithy_is_deployable_and_size_checked():
     server = {"supported_versions": ["2025-11-25"]}
     cfg = GatewayConfig.model_validate(
         {
             "server": server,
-            "targets": [{"type": "smithy", "name": "weather", "model": WEATHER_MODEL, "base_url": "http://h"}],
+            "targets": [{"type": "smithy", "name": "weather", "model": _aws(WEATHER_MODEL), "base_url": "http://h"}],
         }
     )
     assert preflight(cfg) == []  # deployable: no NOTICE, nothing else to flag
     cfg = GatewayConfig.model_validate(
         {
             "server": server,
-            "targets": [{"type": "smithy", "name": "weather", "model": _oversized_model(), "base_url": "http://h"}],
+            "targets": [
+                {"type": "smithy", "name": "weather", "model": _aws(_oversized_model()), "base_url": "http://h"}
+            ],
         }
     )
     findings = preflight(cfg)

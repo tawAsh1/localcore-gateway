@@ -13,15 +13,20 @@ adds the ``<target>___`` prefix uniformly.
 Local divergences, deliberate for a dev tool: any restJson1 model is
 accepted (AWS restricts custom models to AWS services and ships the
 api-models-aws set), and ``base_url`` is required because endpoint rule sets
-are not implemented. Timestamps are advertised (and passed through) as
-date-time strings rather than restJson1's epoch-seconds body default -- a
-documented simplification.
+are not implemented.
+
+Schemas, results and errors follow what AWS was measured to do
+(docs/aws-observed-behavior.md): timestamps are date-time strings, sent as
+given, and the members of an ``httpPayload`` structure are the arguments.
+Requests follow restJson1 instead, because AWS's break the protocol;
+:func:`differing_operations` finds the operations that this affects.
 
 Invocation is httpx (like OpenAPI targets), applying the restJson1 bindings:
 ``httpLabel`` members interpolate the URI path, ``httpQuery`` /
 ``httpQueryParams`` become query params, ``httpHeader`` headers,
-(``httpPrefixHeaders`` a group of them), ``httpPayload`` the raw body, and every unbound member lands in the JSON
-request body (``jsonName`` respected, both ways). Non-2xx responses map to the standard error envelope.
+(``httpPrefixHeaders`` a group of them), ``httpPayload`` the raw body, and
+every unbound member lands in the JSON request body, under its ``jsonName``.
+Response keys are returned as received.
 """
 
 from __future__ import annotations
@@ -37,7 +42,7 @@ from localcore_gateway.config import GatewayConfig, SmithyTargetConfig
 from localcore_gateway.propagation import Exchange, instrument
 from localcore_gateway.sigv4 import build_signer
 from localcore_gateway.targets.base import Target, ToolDef, ToolOutcome
-from localcore_gateway.targets.openapi_target import _build_auth
+from localcore_gateway.targets.openapi_target import _build_auth, param_text
 
 _RESTJSON1 = "aws.protocols#restJson1"
 _MAX_MODEL_BYTES = 10_000_000  # the real gateway's documented 10 MB cap
@@ -58,7 +63,7 @@ _PRELUDE = {
     "smithy.api#Double": {"type": "number"},
     "smithy.api#BigDecimal": {"type": "number"},
     "smithy.api#Timestamp": {"type": "string", "format": "date-time"},
-    "smithy.api#Blob": {"type": "string", "contentEncoding": "base64"},
+    "smithy.api#Blob": {"type": "string"},
     "smithy.api#Document": {},
     "smithy.api#Unit": {"type": "object", "properties": {}},
 }
@@ -152,8 +157,6 @@ class _Model:
                 mdoc = mtraits.get("smithy.api#documentation")
                 if mdoc:
                     mschema["description"] = mdoc
-                if "smithy.api#default" in mtraits:
-                    mschema["default"] = mtraits["smithy.api#default"]
                 if "smithy.api#required" in mtraits:
                     required.append(member_name)
                 properties[member_name] = mschema
@@ -181,36 +184,45 @@ class _Model:
         elif kind == "timestamp":
             out = {"type": "string", "format": "date-time"}
         elif kind == "blob":
-            out = {"type": "string", "contentEncoding": "base64"}
-        elif kind == "document":
+            out = {"type": "string"}
+        elif kind in ("document", "union"):
             out = {}
         else:
-            # Unions and anything else restJson1 can't express as a flat tool
-            # schema: reject, mirroring the real gateway's unsupported list.
             raise ValueError(f"smithy target {self.target!r}: shape {shape_id!r} has unsupported type {kind!r}")
         if doc and "description" not in out:
             out["description"] = doc
         return out
 
-    def rename(self, shape_id: str, value: Any, *, to_wire: bool) -> Any:
-        """Translate structure keys between member names and their ``jsonName``s."""
+    def to_wire(self, shape_id: str, value: Any) -> Any:
+        """``value`` with ``jsonName``s in place of member names."""
         shape = self.shapes.get(shape_id) or {}
         kind = shape.get("type")
-        if kind == "structure" and isinstance(value, dict):
-            names: dict[str, tuple[str, str]] = {}
-            for member_name, member in (shape.get("members") or {}).items():
-                wire = (member.get("traits") or {}).get("smithy.api#jsonName", member_name)
-                src, dst = (member_name, wire) if to_wire else (wire, member_name)
-                names[src] = (dst, member["target"])
-            return {
-                names[k][0] if k in names else k: self.rename(names[k][1], v, to_wire=to_wire) if k in names else v
-                for k, v in value.items()
-            }
+        if kind in ("structure", "union") and isinstance(value, dict):
+            renamed = {}
+            for name, item in value.items():
+                member = (shape.get("members") or {}).get(name) or {"target": ""}
+                wire = (member.get("traits") or {}).get("smithy.api#jsonName", name)
+                renamed[wire] = self.to_wire(member["target"], item)
+            return renamed
         if kind == "list" and isinstance(value, list):
-            return [self.rename(shape["member"]["target"], v, to_wire=to_wire) for v in value]
+            return [self.to_wire(shape["member"]["target"], v) for v in value]
         if kind == "map" and isinstance(value, dict):
-            return {k: self.rename(shape["value"]["target"], v, to_wire=to_wire) for k, v in value.items()}
+            return {k: self.to_wire(shape["value"]["target"], v) for k, v in value.items()}
         return value
+
+    def renames(self, shape_id: str, seen: set[str]) -> bool:
+        """Whether a ``jsonName`` changes a name anywhere in the shape."""
+        if shape_id in seen:
+            return False
+        seen.add(shape_id)
+        shape = self.shapes.get(shape_id) or {}
+        members = dict(shape.get("members") or {})
+        members |= {key: shape[key] for key in ("member", "value") if key in shape}
+        return any(
+            (m.get("traits") or {}).get("smithy.api#jsonName", name) != name or self.renames(m["target"], seen)
+            for name, m in members.items()
+            if "target" in m
+        )
 
 
 class _Operation:
@@ -228,7 +240,7 @@ class _Operation:
             )
         self.method: str = http["method"]
         self.uri: str = http["uri"]
-        self.description: str = traits.get("smithy.api#documentation") or ""
+        self.description: str | None = traits.get("smithy.api#documentation")
 
         input_id = (op.get("input") or {}).get("target", "smithy.api#Unit")
         output_id = (op.get("output") or {}).get("target", "smithy.api#Unit")
@@ -241,16 +253,8 @@ class _Operation:
         self.output_schema = model.schema(output_id) if output_id != "smithy.api#Unit" else None
 
         self._model = model
-        self._input_id = input_id
-        # The shape of the response body: the httpPayload member's, else the whole output.
-        self._body_id = next(
-            (
-                m["target"]
-                for m in model.members(output_id).values()
-                if "smithy.api#httpPayload" in (m.get("traits") or {})
-            ),
-            output_id,
-        )
+        self._body_id = input_id  # the shape of the JSON request body
+        self._always_body = False
 
         # Binding plan: member name -> (kind, binding detail).
         self.bindings: dict[str, tuple[str, str]] = {}
@@ -267,9 +271,51 @@ class _Operation:
             elif "smithy.api#httpPrefixHeaders" in mtraits:
                 self.bindings[member_name] = ("prefix_headers", mtraits["smithy.api#httpPrefixHeaders"])
             elif "smithy.api#httpPayload" in mtraits:
-                self.bindings[member_name] = ("payload", member_name)
+                self._body_id = member["target"]
+                if (model.shapes.get(member["target"]) or {}).get("type") == "structure":
+                    self._flatten_payload(member_name, required="smithy.api#required" in mtraits)
+                else:
+                    self.bindings[member_name] = ("payload", member_name)
             else:
                 self.bindings[member_name] = ("body", member_name)
+
+        # Not in AWS's schemas. An argument of this name is still understood.
+        for member_name, (kind, _) in self.bindings.items():
+            if kind == "query_params":
+                self._drop_argument(member_name)
+
+    def _drop_argument(self, name: str) -> bool:
+        """Take the argument out of the tool schema; returns whether it was required."""
+        self.input_schema["properties"].pop(name, None)
+        required = self.input_schema.get("required", [])
+        if name not in required:
+            return False
+        required.remove(name)
+        if not required:
+            del self.input_schema["required"]
+        return True
+
+    def _flatten_payload(self, member_name: str, *, required: bool) -> None:
+        """Make the members of an ``httpPayload`` structure arguments of their own."""
+        self._always_body = True
+        self._drop_argument(member_name)
+        payload = self._model.schema(self._body_id)
+        for name, schema in payload["properties"].items():
+            self.input_schema["properties"].setdefault(name, schema)
+            self.bindings.setdefault(name, ("body", name))
+        if required and payload.get("required"):
+            self.input_schema["required"] = [*self.input_schema.get("required", []), *payload["required"]]
+
+    def differs_on_aws(self) -> bool:
+        """Whether AWS's request loses or misnames something (see docs/aws-observed-behavior.md)."""
+        return any(
+            kind in ("query_params", "prefix_headers") or (kind == "query" and detail != name)
+            for name, (kind, detail) in self.bindings.items()
+        ) or any(
+            self._model.renames(self._body_id, set())
+            for kind, _ in self.bindings.values()
+            if kind in ("body", "payload")
+        )
 
     def request(self, arguments: dict[str, Any]) -> dict[str, Any]:
         """The httpx request kwargs for ``arguments`` (restJson1 bindings)."""
@@ -291,7 +337,7 @@ class _Operation:
                     raise ValueError(f"missing required path parameter {member_name!r}")
                 continue
             if kind == "label":
-                labels[detail] = _param_str(value)
+                labels[detail] = param_text(value)
             elif kind == "query":
                 params[detail] = _query_value(value)
             elif kind == "query_params":
@@ -317,36 +363,52 @@ class _Operation:
             if isinstance(payload, str):
                 kwargs["content"] = payload
             else:
-                members = self._model.members(self._input_id)
-                target = next(m["target"] for n, m in members.items() if self.bindings[n][0] == "payload")
-                kwargs["json"] = self._model.rename(target, payload, to_wire=True)
-        elif body:
-            kwargs["json"] = self._model.rename(self._input_id, body, to_wire=True)
+                kwargs["json"] = self._model.to_wire(self._body_id, payload)
+        elif body or self._always_body:
+            kwargs["json"] = self._model.to_wire(self._body_id, body)
         return kwargs
 
-    def response(self, body: Any) -> Any:
-        """A JSON response body with ``jsonName`` keys mapped back to member names."""
-        return self._model.rename(self._body_id, body, to_wire=False)
+
+def _operations(target: str, ast: dict[str, Any]) -> tuple[str, dict[str, _Operation]]:
+    """The service's name in errors, and its operations by tool name."""
+    model = _Model(target, ast)
+    operations: dict[str, _Operation] = {}
+    for op_id in model.operation_ids():
+        op = _Operation(model, op_id)
+        if op.name in operations:
+            raise ValueError(f"smithy target {target!r}: duplicate operation name {op.name!r}")
+        operations[op.name] = op
+    service_id, service = model.service()
+    traits = service.get("traits") or {}
+    name = (
+        (traits.get("aws.auth#sigv4") or {}).get("name")
+        or (traits.get("aws.api#service") or {}).get("endpointPrefix")
+        or service_id.split("#", 1)[1].lower()
+    )
+    return name, operations
 
 
-def _param_str(value: Any) -> str:
-    """restJson1 text form for path/query/header values."""
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    return str(value)
+def differing_operations(target: str, ast: dict[str, Any]) -> list[str]:
+    """The operations AWS sends another request for than we do; raises ValueError for an unusable model."""
+    return [name for name, op in _operations(target, ast)[1].items() if op.differs_on_aws()]
+
+
+def namespace(ast: dict[str, Any]) -> str:
+    """The namespace of the model's service."""
+    return _Model("", ast).service()[0].split("#", 1)[0]
 
 
 def _query_value(value: Any) -> str | list[str]:
     if isinstance(value, list):
-        return [_param_str(v) for v in value if v is not None]
-    return _param_str(value)
+        return [param_text(v) for v in value if v is not None]
+    return param_text(value)
 
 
 def _header_value(value: Any) -> str:
     """Lists are comma-separated; items containing `,` or `"` are quoted."""
     if not isinstance(value, list):
-        return _param_str(value)
-    items = [_param_str(v) for v in value if v is not None]
+        return param_text(value)
+    items = [param_text(v) for v in value if v is not None]
     return ", ".join(json.dumps(i, ensure_ascii=False) if "," in i or '"' in i else i for i in items)
 
 
@@ -360,13 +422,8 @@ class SmithyTarget(Target):
                 f"smithy target {cfg.name!r}: model is {size} bytes, over the real gateway's "
                 f"{_MAX_MODEL_BYTES}-byte (10 MB) limit"
             )
-        model = _Model(cfg.name, ast)
-        self._ops: dict[str, _Operation] = {}
-        for op_id in model.operation_ids():
-            op = _Operation(model, op_id)
-            if op.name in self._ops:
-                raise ValueError(f"smithy target {cfg.name!r}: duplicate operation name {op.name!r}")
-            self._ops[op.name] = op
+        self._service, self._ops = _operations(cfg.name, ast)
+        for op in self._ops.values():
             cfg.metadata_configuration.reject_request_headers(
                 (
                     name
@@ -417,18 +474,38 @@ class SmithyTarget(Target):
                 is_error=True,
             )
         if resp.status_code >= 300:
-            return ToolOutcome(
-                payload={
-                    "errorMessage": f"{op.method} {op.uri} returned HTTP {resp.status_code}: {resp.text[:500]}",
-                    "errorType": "HttpError",
-                },
-                is_error=True,
-            )
+            return self._error(op, resp)
         try:
-            payload = op.response(resp.json())
+            payload = resp.json()
         except ValueError:
             payload = {"content": resp.text}  # as for OpenAPI targets
         return ToolOutcome(payload=payload, is_error=False)
+
+    def _error(self, op: _Operation, response: httpx.Response) -> ToolOutcome:
+        """An HTTP error in AWS's form, which looks like that of an AWS SDK."""
+        kind, message = "UnknownError", "Unknown error"
+        try:
+            body = response.json()
+        except ValueError:
+            if response.text:
+                kind = message = response.text
+        else:
+            if isinstance(body, dict):
+                message = body.get("message") or body.get("Message") or message
+        error = {
+            "errorType": kind,
+            "errorMessage": message,
+            "statusCode": response.status_code,
+            "service": self._service,
+            "operation": op.name,
+        }
+        text = json.dumps(error, ensure_ascii=False, separators=(",", ":"))
+        return ToolOutcome(
+            payload=f"DependencyFailedException - {text}",
+            is_error=True,
+            debug_meta=False,
+            logs=[f"HTTP {response.status_code}: {response.text[:500]}"],  # the text above may leave out the reason
+        )
 
     async def aclose(self) -> None:
         await self._client.aclose()

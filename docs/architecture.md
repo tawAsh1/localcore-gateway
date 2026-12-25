@@ -206,7 +206,7 @@ describes the behavior; this is how it is built.
   outbound auth is static API key (header/query),
   bearer or SigV4 (no OAuth 2LO). Smithy accepts any restJson1 model locally
   (AWS restricts custom models to AWS services), requires `base_url` (no
-  endpoint rule sets), and simplifies timestamps to date-time strings.
+  endpoint rule sets), and sends proper restJson1 requests where AWS's are not.
 - The hybrid features (`type: aws-gateway`, `lambda.backend: aws`) talk to
   real AWS and have no AgentCore analog as *local* concepts; they need the
   `aws` extra and credentials, and inherit AWS-side behavior (cold starts,
