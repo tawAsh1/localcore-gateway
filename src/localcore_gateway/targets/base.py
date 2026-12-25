@@ -40,6 +40,7 @@ class PromptDef:
     name: str
     description: str
     arguments: list[dict[str, Any]] = field(default_factory=list)  # {name, description, required}
+    title: str | None = None
 
 
 @dataclass
@@ -53,7 +54,7 @@ class ResourceDef:
 
     uri: str
     description: str
-    mime_type: str
+    mime_type: str | None = None
     title: str | None = None
     template: bool = False
 

@@ -9,7 +9,7 @@ protocol version 2025-11-25 unless stated otherwise. AWS can change any of it wi
 ## Arguments
 
 - `arguments` are validated against the tool's input schema before the target is
-  called, for Lambda, OpenAPI and MCP-server targets. A failure is an ordinary
+  called, for Lambda, OpenAPI, Smithy and MCP-server targets. A failure is an ordinary
   tool result (HTTP 200, `isError: true`) without `_meta.debug`, shown at every
   exception level. Each error is one line, in the schema's property order:
 
@@ -221,8 +221,9 @@ Catalog:
 - Tool names containing `___`, `.`, `-` and `/` work. All pages of the upstream's
   `tools/list` are read.
 - Resources and templates are listed with the URI (or template) as their `name`.
-  `title` and `mimeType` are kept. A missing `description` becomes `""`, for
-  prompts too.
+  `title` and `mimeType` are kept, and a missing `mimeType` stays missing, in
+  `resources/read` too. A missing `description` becomes `""`. Prompts keep their
+  `title`.
 - A URI that two targets have is listed once. The target that was created first,
   and was also first by name, answered reads, for templates too.
 - The upstream's `logging` and `completions` capabilities are not passed on.
@@ -253,6 +254,7 @@ Streaming, if the gateway has it enabled and the request accepts
 - `initialize` advertises no `logging`, but `logging/setLevel` works. The methods
   AWS refuses get the MCP SDK's error codes.
 - For shared URIs, config order decides (after `resource_priority`).
+- Catalog entries without a `_meta` of their own have FastMCP's, `{"fastmcp":{"tags":[]}}`.
 
 ## Unknown names
 
@@ -438,7 +440,6 @@ callbacks, which AWS documents as unsupported.
 
 What the emulator does in these cases is our guess:
 
-- **Arguments:** validation for Smithy targets.
 - **Exception level `NONE`:** 5xx errors of OpenAPI targets and Smithy errors are
   hidden; the `McpException` texts for anything but JSON-RPC errors, 401 and 403
   are shown; invalid interceptor output is hidden.
