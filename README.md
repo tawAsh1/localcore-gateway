@@ -22,10 +22,9 @@ is for the *Runtime*, not the Gateway). This fills that gap.
 
 - **MCP Streamable-HTTP at `/mcp`** — the same wire surface as the real gateway
   (built on the [FastMCP](https://github.com/jlowin/fastmcp) 3.x server; no
-  hand-rolled JSON-RPC), including the modern (May 2026+) behavior:
-  **stateful sessions** (`Mcp-Session-Id`) and **SSE-streamed responses**.
-  ⚠️ This is the new default — `server: { stateless: true }` restores the
-  previous buffered-JSON mode.
+  hand-rolled JSON-RPC), including **stateful sessions** (`Mcp-Session-Id`)
+  and **SSE-streamed responses**. ⚠️ Both are on by default, while a real gateway
+  has them only if configured; `server: { stateless: true }` turns them off.
 - **Interactive passthrough (MCP targets)** — mid-call **progress** and
   **logging** notifications stream through to the caller as they're
   produced, and downstream **elicitation** (form mode) and **sampling**

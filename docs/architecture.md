@@ -40,14 +40,14 @@ return value  →  MCP tool result   (errors → MCP isError;
 
 | AgentCore Gateway | Here |
 |---|---|
-| MCP Streamable HTTP at `/mcp`, sessions (`Mcp-Session-Id`) + SSE streaming (since May 2026) | `FastMCP.http_app(path="/mcp")` in session/SSE mode by default; `server.stateless: true` restores the pre-May-2026 buffered-JSON behavior |
+| MCP Streamable HTTP at `/mcp`, sessions (`Mcp-Session-Id`) + SSE streaming, both optional | `FastMCP.http_app(path="/mcp")` in session/SSE mode by default; `server.stateless: true` = a gateway without them: buffered JSON, no sessions |
 | Response form follows `Accept`: SSE for clients that accept `text/event-stream`, one buffered JSON response for all others | `accept.AcceptCompatMiddleware` in front of the MCP SDK, which alone answers 406 (see [connecting-agents.md](connecting-agents.md#raw-http-the-accept-header)) |
 | `metadataConfiguration`: allowlisted request headers, query parameters and response headers propagated per target; `propagatedHeadersEncoding` for Lambda | `metadata_configuration` / `lambda.propagated_headers_encoding`; see [Propagation](#header-and-query-parameter-propagation) |
 | Tool naming `target___tool` | `gateway.NAME_SEP = "___"`, one MCP tool per `(target, tool)` |
 | Lambda target: args as event | `LambdaTarget.call_tool` passes `arguments` as the Lambda `event` |
 | `context.client_context.custom['bedrockAgentCoreToolName']` | injected by `LambdaTarget` (plus `bedrockAgentCoreGatewayId`, `bedrockAgentCoreTargetId`, …) |
 | Arguments validated against the input schema before the target is called | `validation.argument_error`, called by `GatewayTool.run`; off for `aws-gateway` targets (`Target.validates_arguments`) |
-| Lambda return → tool result: compact JSON text, or the MCP result the function returned | `lambda_target.lambda_outcome`, `GatewayTool.run` |
+| Lambda return → tool result: compact JSON text, or the MCP result the function returned | `targets.base.data_outcome`, `GatewayTool.run` |
 | Malformed `tools/call` → HTTP 400; unknown names → JSON-RPC error `-32602` | `wire.RequestCheckMiddleware`; `gateway.GatewayServer` |
 | `outputSchema` in `tools/list` for MCP-server targets only | `Target.shows_output_schema` |
 | `tools/list` and the prompt and resource lists in pages of 30, ordered by name or URI; `disableMcpListToolsPagination` | `gateway.GatewayServer`; `server.tools_page_size` (`0` = no paging) |
@@ -55,7 +55,7 @@ return value  →  MCP tool result   (errors → MCP isError;
 | `toolSchema.inlinePayload` | each `ToolSpec.input_schema` in config |
 | `exceptionLevel`: detailed errors plus `_meta.debug` with `DEBUG`, else a generic message | `server.exception_level`, applied in `GatewayTool` / `GatewayPrompt` / `GatewayResource`, after history and log got the detail. Default `DEBUG`, unlike AWS's API; see [configuration.md](configuration.md#exception_level--error-detail-for-clients-exceptionlevel) |
 | Outbound IAM auth (`iamCredentialProvider`: `service`, `region`) for OpenAPI and MCP targets | `auth.type: sigv4`; signs with the local AWS credential chain or `auth.profile` instead of the gateway's service role |
-| `interceptorConfigurations`: REQUEST and RESPONSE Lambda functions around every MCP request | `interceptors.InterceptorMiddleware`; see [Interceptors](#interceptors) |
+| `interceptorConfigurations`: REQUEST and RESPONSE Lambda functions around MCP requests | `interceptors.InterceptorMiddleware`; see [Interceptors](#interceptors) |
 | Inbound authorizer (OAuth/JWT \| IAM) | **not implemented** — no inbound auth (local dev tool) |
 | `x_amz_bedrock_agentcore_search` | **not implemented** (intentionally omitted) |
 | `SynchronizeGatewayTargets` (`PUT /gateways/{id}/synchronize`, 202 + async) | `POST /-/sync` / `lcgw sync` — **synchronous**, returns the per-target diff directly |

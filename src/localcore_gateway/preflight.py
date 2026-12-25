@@ -6,10 +6,12 @@ before you deploy. Three severities:
 * ERROR  -- hard validation; the deploy WILL be rejected, or the target ends
   up in status FAILED (OpenAPI specs are validated asynchronously).
 * WARN   -- service quotas (adjustable per account unless the message says
-  otherwise), and constructs AWS documents as unsupported without documenting
-  that the deploy is rejected.
+  otherwise), and constructs that deploy, or may, but do not work as here.
 * NOTICE -- local-only constructs with no AWS analog, where there is nothing
-  to deploy, and defaults that differ from AWS's.
+  to deploy, defaults that differ from AWS's, and constructs AWS documents as
+  unsupported but was measured to accept.
+
+What was measured is in docs/aws-observed-behavior.md ("Creating targets").
 
 Constraint sources (checked as of 2026-12):
 
@@ -34,7 +36,7 @@ import ipaddress
 import json
 import re
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -42,7 +44,7 @@ from urllib.parse import urlsplit
 import yaml
 
 from localcore_gateway.config import GatewayConfig, OpenAPITargetConfig, SmithyTargetConfig, ToolSpec
-from localcore_gateway.targets.openapi_target import HTTP_METHODS, SUBSCHEMA_LISTS, SUBSCHEMA_MAPS, SUBSCHEMAS
+from localcore_gateway.targets.openapi_target import HTTP_METHODS, SUBSCHEMA_LISTS, SUBSCHEMA_MAPS, SUBSCHEMAS, Spec
 from localcore_gateway.targets.smithy_target import differing_operations, namespace
 
 # --- CreateGateway / CreateGatewayTarget name patterns (hard validation) ---
@@ -83,13 +85,11 @@ _LOCAL_ONLY_RULES: tuple[tuple[str, Callable[[Any], bool]], ...] = (
 
 # --- OpenAPI targets (gateway-schema-openapi) ---
 # The docs state requirements and an "unsupported" list, but not what happens
-# on a violation. ERROR is kept to what real deploys were reported to end
-# FAILED on: no `openapi` attribute, no operationId, no https server URL
-# (service messages quoted in https://github.com/badmintoncryer/cdk-preflight,
-# rule pf-agentcore-gateway-target-openapi-schema). The unsupported list is
-# WARN: AWS's own sample specs use oneOf/anyOf/allOf and deepObject parameters.
-# `securitySchemes` is on that list too but not reported: nearly every spec has
-# it, and auth is configured outside the spec here as on AWS.
+# on a violation. ERROR is kept to what AWS was measured to refuse. The
+# unsupported list is NOTICE where a target was accepted all the same, else
+# WARN. `securitySchemes` is on it too but not reported: accepted, in nearly
+# every spec, and auth is configured outside the spec here as on AWS.
+_ACCEPTED_CONSTRUCTS = frozenset({"anyOf", "allOf", "callbacks"})
 _OPENAPI_VERSION_RE = re.compile(r"3\.[01](\..*)?")
 _OPENAPI_MEDIA_TYPES = frozenset(
     {"application/json", "application/xml", "multipart/form-data", "application/x-www-form-urlencoded"}
@@ -142,6 +142,10 @@ def _listed(items: list[str]) -> str:
     shown = ", ".join(items[:_MAX_LISTED])
     rest = len(items) - _MAX_LISTED
     return f"{shown} and {rest} more" if rest > 0 else shown
+
+
+def _repeated(names: Iterable[str]) -> list[str]:
+    return [name for name, count in Counter(names).items() if count > 1]
 
 
 def _dict(node: Any) -> dict[Any, Any]:
@@ -236,6 +240,10 @@ def _tool_schema_findings(tool: ToolSpec, loc: str) -> Iterator[Finding]:
         )
 
 
+def _known_media_type(media_type: Any) -> bool:
+    return str(media_type).partition(";")[0].strip().lower() in _OPENAPI_MEDIA_TYPES
+
+
 class _OpenAPIScan:
     """Collects the constructs AWS lists as unsupported in an OpenAPI spec.
 
@@ -258,7 +266,7 @@ class _OpenAPIScan:
         for section, scan in (
             ("schemas", self._schema),
             ("parameters", self._parameter),
-            ("requestBodies", self._content),
+            ("requestBodies", self._body),
             ("responses", self._response),
             ("headers", self._content),
             ("pathItems", self._path_item),
@@ -279,7 +287,7 @@ class _OpenAPIScan:
             op = _dict(item.get(method))
             op_path = f"{path}.{method}"
             self._parameters(op, op_path)
-            self._content(op.get("requestBody"), f"{op_path}.requestBody")
+            self._body(op.get("requestBody"), f"{op_path}.requestBody")
             for status, response in _dict(op.get("responses")).items():
                 self._response(response, f"{op_path}.responses.{status}")
             if op.get("callbacks"):
@@ -308,22 +316,27 @@ class _OpenAPIScan:
         if response.get("links"):
             self._add("links", f"{path}.links")
 
+    def _body(self, body: Any, path: str) -> None:
+        """A request body. `_operation_findings` reports its media types and a `oneOf` at its top."""
+        for media_type, media in _dict(_dict(body).get("content")).items():
+            self._schema(_dict(media).get("schema"), f"{path}.content.{media_type}.schema", reported="oneOf")
+
     def _content(self, owner: Any, path: str) -> None:
-        """The `schema` and/or `content` of a parameter, header, body or response."""
+        """The `schema` and/or `content` of a parameter, header or response."""
         owner = _dict(owner)
         self._schema(owner.get("schema"), f"{path}.schema")
         for media_type, media in _dict(owner.get("content")).items():
             media_path = f"{path}.content.{media_type}"
-            if str(media_type).partition(";")[0].strip().lower() not in _OPENAPI_MEDIA_TYPES:
+            if not _known_media_type(media_type):
                 self._add("media types other than JSON, XML and form data", media_path)
             self._schema(_dict(media).get("schema"), f"{media_path}.schema")
 
-    def _schema(self, schema: Any, path: str) -> None:
+    def _schema(self, schema: Any, path: str, reported: str | None = None) -> None:
         if not isinstance(schema, dict) or id(schema) in self._seen:
             return
         self._seen.add(id(schema))
         for keyword in _COMPOSITION_KEYWORDS:
-            if keyword in schema:
+            if keyword in schema and keyword != reported:
                 self._add(keyword, f"{path}.{keyword}")
         for keyword in SUBSCHEMA_MAPS:
             for name, sub in _dict(schema.get(keyword)).items():
@@ -335,20 +348,61 @@ class _OpenAPIScan:
             self._schema(schema.get(keyword), f"{path}.{keyword}")
 
 
-def _operations_without_id(spec: dict[str, Any]) -> list[str]:
-    shared = _dict(_dict(spec.get("components")).get("pathItems"))
-    missing = []
+def _operation_findings(tc: OpenAPITargetConfig, spec: dict[str, Any], loc: str) -> Iterator[Finding]:
+    """What AWS refuses, or cannot call, in the operations of a spec."""
+    reader = Spec(spec)
+
+    def resolve(node: Any) -> dict[str, Any]:
+        try:
+            return reader.resolve(node)
+        except (ValueError, TypeError):
+            return {}  # a broken reference: the gateway does not start with it
+
+    ids: list[str] = []
+    headers: set[str] = set()
+    no_id, media_types, one_of, arrays = [], [], [], []
     for path, raw in _dict(spec.get("paths")).items():
-        item = _dict(raw)
-        ref = item.get("$ref")
-        if isinstance(ref, str) and ref.startswith("#/components/pathItems/"):
-            item = {**_dict(shared.get(ref.rsplit("/", 1)[1])), **item}
-        missing += [
-            f"{method.upper()} {path}"
-            for method in HTTP_METHODS
-            if isinstance(item.get(method), dict) and not item[method].get("operationId")
-        ]
-    return missing
+        item = resolve(raw)
+        for method in HTTP_METHODS:
+            op = item.get(method)
+            if not isinstance(op, dict):
+                continue
+            name = f"{method.upper()} {path}"
+            if op.get("operationId"):
+                ids.append(str(op["operationId"]))
+            else:
+                no_id.append(name)
+            for parameter in map(resolve, _list(item.get("parameters")) + _list(op.get("parameters"))):
+                if parameter.get("in") == "header":
+                    headers.add(str(parameter.get("name")))
+            for media_type, media in _dict(resolve(op.get("requestBody")).get("content")).items():
+                if not _known_media_type(media_type):
+                    media_types.append(f"{name} ({media_type})")
+                schema = resolve(_dict(media).get("schema"))
+                if "oneOf" in schema:
+                    one_of.append(name)
+                elif schema.get("type") == "array":
+                    arrays.append(name)
+
+    for places, problem in (
+        (no_id, "operationId is required on every operation (it becomes the tool name) -- missing on"),
+        (_repeated(ids), "every operationId must be unique -- used more than once:"),
+        (media_types, "request bodies must be JSON, XML or form data -- others at"),
+        (one_of, "a request body whose schema is a `oneOf` is rejected -- at"),
+    ):
+        if places:
+            yield Finding("ERROR", loc, f"{problem} {_listed(places)}")
+    try:
+        tc.metadata_configuration.reject_request_headers(headers, "is a parameter in the OpenAPI spec")
+    except ValueError as exc:
+        yield Finding("ERROR", loc.removesuffix(".spec"), f"rejected by CreateGatewayTarget: {exc}")
+    if arrays:
+        yield Finding(
+            "WARN",
+            loc,
+            "for an array as request body AWS advertises a tool schema without the `body` argument it then asks for, "
+            f"so agents are likely to fail there -- at {_listed(arrays)}",
+        )
 
 
 def _resolved_url(server: dict[str, Any]) -> str:
@@ -400,13 +454,7 @@ def _openapi_findings(cfg: GatewayConfig, tc: OpenAPITargetConfig, loc: str) -> 
             return
         yield Finding("WARN", loc, f"OpenAPI {version} is not a supported version: {supported}")
 
-    missing = _operations_without_id(spec)
-    if missing:
-        yield Finding(
-            "ERROR",
-            loc,
-            f"operationId is required on every operation (it becomes the tool name) -- missing on {_listed(missing)}",
-        )
+    yield from _operation_findings(tc, spec, loc)
 
     # Checked even when the local-only `base_url` overrides it: AgentCore only
     # ever sees the spec.
@@ -430,11 +478,12 @@ def _openapi_findings(cfg: GatewayConfig, tc: OpenAPITargetConfig, loc: str) -> 
         )
 
     for construct, paths in _OpenAPIScan(spec).found.items():
+        accepted = construct in _ACCEPTED_CONSTRUCTS
+        effect = "though AWS was measured to accept it" if accepted else "the tool may not work on AWS"
         yield Finding(
-            "WARN",
+            "NOTICE" if accepted else "WARN",
             loc,
-            f"{construct}: documented as unsupported for OpenAPI targets, the tool may not work on AWS "
-            f"-- at {_listed(paths)}",
+            f"{construct}: documented as unsupported for OpenAPI targets, {effect} -- at {_listed(paths)}",
         )
 
 
@@ -478,8 +527,8 @@ def _interceptor_findings(cfg: GatewayConfig) -> Iterator[Finding]:
                 "NOTICE",
                 loc,
                 "on a gateway with response streaming, AWS was measured to give a RESPONSE interceptor no body for "
-                "streamed tools/call results and to ignore the body it returns, against its documentation: "
-                f"do not rely on it for redaction there{local}",
+                "streamed tools/call results and to ignore the body it returns, against its documentation, "
+                f"unless something was streamed before the result: do not rely on it for redaction there{local}",
             )
 
 
@@ -518,6 +567,17 @@ def preflight(cfg: GatewayConfig) -> list[Finding]:
             )
         )
 
+    if "stateless" not in cfg.server.model_fields_set:
+        findings.append(
+            Finding(
+                "NOTICE",
+                "server.stateless",
+                "not set: sessions and response streaming are on here, but a gateway has them only with "
+                "sessionConfiguration and streamingConfiguration.enableResponseStreaming. Without them no "
+                "progress, log messages, elicitation or sampling reach the client",
+            )
+        )
+
     findings.extend(_interceptor_findings(cfg))
 
     if len(cfg.targets) > _MAX_TARGETS_PER_GATEWAY:
@@ -529,6 +589,10 @@ def preflight(cfg: GatewayConfig) -> list[Finding]:
                 f"{_MAX_TARGETS_PER_GATEWAY} targets per gateway",
             )
         )
+
+    repeated = _repeated(tc.name for tc in cfg.targets)
+    if repeated:
+        findings.append(Finding("ERROR", "targets", f"target names must be unique -- repeated: {_listed(repeated)}"))
 
     for tc in cfg.targets:
         loc = f"targets[{tc.name}]"
@@ -605,6 +669,14 @@ def preflight(cfg: GatewayConfig) -> list[Finding]:
             findings.extend(_smithy_findings(cfg, tc, loc))
 
         tools = _declared_tools(cfg, tc)
+        if tc.type == "lambda":
+            if not tools:
+                findings.append(Finding("ERROR", loc, "a Lambda target without tools is rejected"))
+            # A name both in the file and inline is an override, not a duplicate.
+            if repeated := _repeated(t.name for t in cfg.tools_from_file(tc)) + _repeated(t.name for t in tc.tools):
+                findings.append(
+                    Finding("ERROR", loc, f"tool names must be unique within a target -- repeated: {_listed(repeated)}")
+                )
         if not tools:
             continue
 
@@ -618,12 +690,12 @@ def preflight(cfg: GatewayConfig) -> list[Finding]:
             )
 
         for tool in tools:
-            if not tool.description:
+            if "description" not in tool.model_fields_set:  # an empty one is accepted
                 findings.append(
                     Finding(
                         "ERROR",
                         f"{loc}.tools[{tool.name}]",
-                        "description is required by AgentCore's ToolDefinition (empty descriptions are rejected)",
+                        "description is required by AgentCore's ToolDefinition (it may be empty)",
                     )
                 )
             if len(tool.name) > _MAX_TOOL_NAME_LEN:

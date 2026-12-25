@@ -154,12 +154,13 @@ def test_runs_for_every_json_post(fn):
         assert _post(gw.url, "no/such", headers=version).json()["error"]
         assert _call(gw.url, "nope", headers=version).json()["error"]["code"] == -32602
         assert _call(gw.url, headers={"MCP-Protocol-Version": "1999-01-01"}).status_code == 400
-        assert httpx.post(gw.url, content=b"[1]", headers=version).status_code == 400
+        assert _post(gw.url, "tools/list", headers=version, jsonrpc="1.0").status_code == 400
         assert len(fn.seen) == 16  # both points, each time
         assert fn.seen[13]["gatewayResponse"]["statusCode"] == 400
         assert "Unsupported protocol version" in fn.seen[13]["gatewayResponse"]["body"]["error"]["message"]
 
-        assert httpx.post(gw.url, content=b"{nope").status_code == 400  # not JSON
+        for refused in (b"{nope", b"[1]", b'[{"jsonrpc":"2.0","id":1,"method":"ping"}]', b"5", b"null"):
+            assert httpx.post(gw.url, content=refused, headers=version).status_code == 400
         httpx.delete(gw.url)
         httpx.get(f"{gw.base_url}/-/invocations")
         assert len(fn.seen) == 16
@@ -379,7 +380,7 @@ def test_streamed_tool_call_has_no_body(fn, caplog):
     assert event["result"]["content"][0]["text"] == '{"fine":1}'
     session = {"Mcp-Session-Id": headers["Mcp-Session-Id"]}
     assert fn.seen[-1]["gatewayResponse"] == {"isStreamingResponse": True, "headers": session, "statusCode": 200}
-    assert "returned a body for a streamed tools/call: ignored" in caplog.text
+    assert "returned a body for the first event of a streamed tools/call: ignored" in caplog.text
 
 
 def test_reading_the_body_of_a_stream_fails_closed(fn):
@@ -447,12 +448,60 @@ async def test_elicitation_still_streams(fn, point):
     assert progress == [1]
     assert gap > 0.8  # the progress arrived at once, not with the elicitation
     if point == "RESPONSE":
-        # Not measured, as AWS documents it: one run per message with an ID, headers and status with the first only.
-        streamed = [e["gatewayResponse"] for e in fn.seen if e["gatewayResponse"]["isStreamingResponse"]]
-        assert [sorted(s) for s in streamed] == [
-            ["headers", "isStreamingResponse", "statusCode"],
-            ["isStreamingResponse"],
-        ]
+        # One run for the first event, here the progress, and one for the answer. None for the elicitation.
+        first, answer = [e["gatewayResponse"] for e in fn.seen if e["gatewayResponse"]["isStreamingResponse"]]
+        assert sorted(first) == ["headers", "isStreamingResponse", "statusCode"]
+        assert sorted(answer) == ["body", "headers", "isStreamingResponse", "statusCode"]
+        assert answer["body"]["result"]["content"][0]["text"] == "got yes"
+
+
+def _logging_upstream() -> FastMCP:
+    srv = FastMCP("up")
+
+    @srv.tool
+    async def talk(ctx: Context) -> str:
+        await ctx.info("hello")
+        return "secret"
+
+    _ = talk
+    return srv
+
+
+@pytest.mark.parametrize(("returned", "answer"), [('{"replaced": True}', {"replaced": True}), ("None", {})])
+def test_answer_after_other_events_is_replaced(fn, returned, answer):
+    body = f"""
+    if not response["isStreamingResponse"]:
+        return respond(body=response["body"])
+    if "body" not in response:
+        return respond(statusCode=203, headers={{"X-Trace": "first"}}, body={{"ignored": 1}})
+    return respond(body={returned})
+    """
+    with serve_asgi(_logging_upstream().http_app(path="/mcp")) as up:
+        allowed = {"allowed_response_headers": ["X-Trace"]}
+        target = {"type": "mcp", "name": "up", "url": f"{up}/mcp", "metadata_configuration": allowed}
+        with _serve(fn.config(body, "RESPONSE"), targets=(target,), stateless=False) as gw:
+            r = _call(gw.url, "up___talk", headers=_session(gw.url))
+    assert (r.status_code, r.headers["x-trace"]) == (203, "first")
+    log_message, last = _events(r)
+    assert log_message["method"] == "notifications/message"
+    assert last == answer
+    seen = fn.seen[-1]["gatewayResponse"]
+    assert (seen["statusCode"], seen["headers"]["X-Trace"]) == (203, "first")
+    assert seen["body"]["result"]["content"][0]["text"] == "secret"
+
+
+def test_failure_before_a_stream_starts(fn):
+    body = """
+    if response["isStreamingResponse"]:
+        raise RuntimeError("boom")
+    return respond(body=response["body"])
+    """
+    with serve_asgi(_logging_upstream().http_app(path="/mcp")) as up:
+        target = {"type": "mcp", "name": "up", "url": f"{up}/mcp"}
+        with _serve(fn.config(body, "RESPONSE"), targets=(target,), stateless=False) as gw:
+            r = _call(gw.url, "up___talk", headers=_session(gw.url))
+    assert (r.status_code, r.headers["content-type"]) == (500, "application/json")
+    assert "boom" in _text(r)
 
 
 async def test_documented_streaming_mode(fn):
@@ -479,6 +528,8 @@ async def test_documented_streaming_mode(fn):
 async def test_failure_in_a_started_stream(fn):
     # Not measured. The status has gone out, so the failure is the answer to the request.
     body = """
+    if response["isStreamingResponse"] and "body" not in response:
+        return out()
     if response["isStreamingResponse"]:
         raise RuntimeError("boom")
     return respond(body=response["body"])

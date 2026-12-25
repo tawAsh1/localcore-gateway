@@ -48,16 +48,21 @@ files it references (`spec_file`, `tool_schema_file`, `env_file`).
 
 ### `stateless` — serving mode
 
-Since May 2026 the real gateway maintains **stateful MCP sessions**
-(`Mcp-Session-Id` issued on initialize) and **streams responses over SSE**
-([sessions](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-sessions.html)).
-`stateless: false` (the default) reproduces that: sessions via the MCP SDK's
-session manager, SSE responses, and it is what mid-call progress/logging
-notifications and elicitation/sampling passthrough need to actually stream.
-`stateless: true` restores the pre-May-2026 behavior this project shipped
-with previously — buffered JSON responses, no sessions (mid-call
-notifications are buffered away; elicitation/sampling passthrough is
-rejected).
+Since May 2026 a real gateway can maintain **stateful MCP sessions**
+(`Mcp-Session-Id` issued on initialize) and **stream responses over SSE**. It has
+to be created with
+[`sessionConfiguration`](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-sessions.html) and
+[`streamingConfiguration.enableResponseStreaming`](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-mcp-streaming.html)
+for that.
+
+- `stateless: false` (the default) reproduces a gateway with both. Mid-call
+  progress and logging notifications, elicitation and sampling need them.
+  `lcgw preflight` reminds you of the two settings if `stateless` is not set.
+- `stateless: true` reproduces a gateway with neither: buffered JSON responses,
+  no sessions (mid-call notifications are buffered away; elicitation/sampling
+  passthrough is rejected).
+
+AWS's two settings are independent; here one switch sets both.
 
 > **Breaking default (0.x):** older versions always served stateless.
 > Set `server: { stateless: true }` to restore the old behavior exactly.
@@ -659,7 +664,7 @@ all others as HTTP headers and query parameters.
 - Header and query parameter names match case-insensitively and are passed on as
   the client spelled them. Of several with the same name, the first wins.
 - For Lambda targets the client context, propagated values included, may be at
-  most 3583 bytes of JSON. More fails the call, as on AWS
+  most 3583 characters of JSON. More fails the call, as on AWS
   ([details](aws-observed-behavior.md#header-and-query-parameter-propagation)).
 - Client headers with an underscore in the name are dropped, as on AWS.
 - Header values, in both directions, may be at most 4 KB of printable ASCII.
@@ -722,9 +727,9 @@ keys are errors, and so are AWS's settings for HTTP and inference targets
 (`responseInterceptionMode`, `responseStreamingConfiguration`,
 `payloadFilter`): this gateway has no such targets.
 
-- Interceptors run for every POST to the MCP endpoint whose body is JSON:
-  `initialize`, notifications and requests the gateway then refuses included.
-  They do not run for GET and DELETE.
+- Interceptors run for every POST to the MCP endpoint whose body is a JSON
+  object: `initialize`, notifications and requests the gateway then refuses
+  included. They do not run for batches, GET and DELETE.
 - They **fail closed**. If the function raises, times out or returns something
   unusable, the client gets HTTP 500 with an error whose detail depends on
   [`exception_level`](#exception_level--error-detail-for-clients-exceptionlevel).
@@ -758,25 +763,33 @@ has to accept `initialize` and discovery without them.
 
 > **AWS's documentation and behavior differ.** The documentation says the
 > function gets the body of each event and can replace it. A real gateway passed
-> **no `body`** and ignored the one returned, so an interceptor that redacts
-> results does nothing for streamed ones, or fails with a `KeyError`.
+> **no `body`** for the first event of a stream, usually the result, and ignored
+> the one returned. An interceptor that redacts results does nothing for these,
+> or fails with a `KeyError`.
 
 This concerns tool results sent as an SSE stream: `stateless: false` (the
 default) and a client that accepts `text/event-stream`, as MCP SDK clients do.
 Everything else, failed tool calls and `tools/list` included, is answered as JSON
 when there is a RESPONSE interceptor, and gives the function the body.
 
-- `measured` (default): the function gets `isStreamingResponse: true`, `headers`
-  and `statusCode`. It can change the status code and allowlisted headers, or
-  block the result by raising. A returned body is ignored with a WARNING.
-- `documented`: it also gets the `body` of each event and can replace it. Use
-  this to try a function against the documentation; do not expect it to work on
-  a real gateway.
+- `measured` (default):
+  - For the **first event** of a stream, whatever it is, the function gets
+    `isStreamingResponse: true`, `headers` and `statusCode`. It can change the
+    status code and allowlisted headers, or block the response by raising. A
+    returned body is ignored with a WARNING.
+  - If that was not the result yet, but a progress or log message, an elicitation
+    or a sampling request of an MCP server, the function runs again **for the
+    result**, with its `body`. The body it returns replaces the result; without
+    one the client gets `{}`.
+  - Events in between pass through at once.
+- `documented`: the function runs once per message with a JSON-RPC `id` (the
+  result, and elicitation or sampling requests before it), gets its `body` and can
+  replace it. Headers and status code come with the first one only. Use this to
+  try a function against the documentation; do not expect it to work on a real
+  gateway.
 
-In both modes the function runs once per message with a JSON-RPC `id`: the
-result, and elicitation or sampling requests before it. Headers and status code
-come with the first one only, and can only be changed until something has been
-sent. Progress and log messages pass through at once.
+In both modes, status code and headers can only be changed until something has
+been sent.
 
 To redact tool results reliably, set `stateless: true` here and turn response
 streaming off on AWS.

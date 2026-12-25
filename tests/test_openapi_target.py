@@ -6,7 +6,7 @@ from fastmcp import Client
 
 from localcore_gateway.config import GatewayConfig
 from localcore_gateway.gateway import build_gateway
-from localcore_gateway.targets.openapi_target import OpenAPITarget, _build_auth, _Spec
+from localcore_gateway.targets.openapi_target import OpenAPITarget, Spec, _build_auth
 
 # operationId chosen to expose FastMCP's slugify/split: it has '-', '.', and
 # '__'. AgentCore uses it verbatim; FastMCP's own naming would mangle it.
@@ -328,5 +328,5 @@ def test_unusable_reference(schema, message):
 def test_heavily_cross_referenced_schemas_stay_finite():
     names = [f"S{i}" for i in range(12)]
     schemas = {n: {"type": "object", "properties": {m: {"$ref": f"{REF}{m}"} for m in names}} for n in names}
-    spec = _Spec({"components": {"schemas": schemas}})
+    spec = Spec({"components": {"schemas": schemas}})
     assert len(str(spec.tool_schema({"$ref": f"{REF}S0"}))) < 1_000_000

@@ -4,6 +4,7 @@ What a real AgentCore Gateway did when we called it, and where this emulator
 deliberately does something else. **Measured, not documented by AWS**: one
 account, region ap-northeast-1, 2026-12-25 and 26, with `exceptionLevel: DEBUG` and
 protocol version 2025-11-25 unless stated otherwise. AWS can change any of it without notice.
+[Still unmeasured](#still-unmeasured) lists where the emulator follows our guess.
 
 ## Arguments
 
@@ -48,8 +49,7 @@ protocol version 2025-11-25 unless stated otherwise. AWS can change any of it wi
   without `params` or `name` is refused with HTTP 400 and JSON-RPC error
   `-32600`, `Invalid request - Malformed JSON-RPC request`.
 
-**Here:** the same for all target types, including Smithy and mock targets, for
-which validation was not measured. Exceptions and guesses:
+**Here:** the same for all target types. Exceptions:
 
 - `aws-gateway` targets leave validation to the deployed gateway.
 - Keywords not listed above (such as `contains` and `dependentRequired`) get the
@@ -130,12 +130,6 @@ Results:
   leaving it out is an ordinary validation error.
 - 5xx answers are not retried.
 
-Our guesses: 5xx errors are hidden with the exception level off; a recursive
-`$ref` becomes `{}`; two parameters of the same name in different places are one
-argument too; any body that is not an object with properties is the argument
-`body`; objects in a query follow `style` and `explode`; a `default` counts for
-query parameters only.
-
 ## Smithy targets
 
 Measured with a small hand-written restJson1 model in the Lambda service's
@@ -194,10 +188,6 @@ was accepted.
 - `Region` and `Endpoint` are not implemented: a model could send signed requests
   anywhere.
 - Any namespace works locally; `lcgw preflight` reports it.
-
-Our guesses: `errorType` ignores `x-amzn-errortype` and `__type` (it is not known
-whether AWS does); `Message` counts as `message`; `service` is the signing name,
-or else the endpoint prefix; errors are hidden with the exception level off.
 
 ## MCP-server targets
 
@@ -262,11 +252,7 @@ Streaming, if the gateway has it enabled and the request accepts
 - Unreadable answers and streams without an answer fail at once, with our text.
 - `initialize` advertises no `logging`, but `logging/setLevel` works. The methods
   AWS refuses get the MCP SDK's error codes.
-- For shared URIs, config order decides (after `resource_priority`). Whether AWS
-  goes by creation or by name is open.
-
-Our guess: every error in the table is shown with the exception level off, like
-the two that were measured.
+- For shared URIs, config order decides (after `resource_priority`).
 
 ## Unknown names
 
@@ -354,8 +340,10 @@ cursors do not expire.
 ## Interceptors
 
 - They run for `initialize`, notifications, `ping`, `tools/list`, `tools/call`,
-  unknown methods and tools, unsupported protocol versions and session errors.
-  They do not run for a body that is not valid JSON.
+  unknown methods and tools, unsupported protocol versions, session errors,
+  client responses, and requests without `jsonrpc`, without params or with a list
+  as arguments. They do not run for GET, DELETE, batches, scalars and bodies that
+  are not valid JSON.
 - `gatewayResponse` is present and `null` for REQUEST. The documentation says it
   is absent.
 - `gatewayResponse.headers` was `{}` for plain responses. It has `Mcp-Session-Id`
@@ -387,17 +375,26 @@ cursors do not expire.
 the client got the original event; a returned `statusCode` was applied. AWS
 documents that the event's body is passed and can be replaced. On the same
 gateway a failing Lambda, an unknown tool, `initialize` and `tools/list` were
-answered as `application/json`, with the body passed as usual. Only streams with
-a single event were measured.
+answered as `application/json`, with the body passed as usual.
 
-**Here:** the same. Not measured, so our reading:
+If an MCP server sent a log message or an elicitation before the answer, the
+function ran twice:
 
-- Streams with several events: one run per message with a JSON-RPC `id`, as
-  documented; headers and status code with the first one only; no `body` in any
-  of them. If a run fails once the stream has started, the failure is sent as the
-  answer to the request, and the stream ends.
-- On streams, a returned header is applied like the status code, and `mcp: {}`
-  passes the event on.
+1. Without a `body`, as above. The status code and headers it returned applied to
+   the response. When it raised, the client got HTTP 500 as JSON.
+2. For the answer, with its `body`, and with `headers` (those of the first run
+   included), `statusCode` and `isStreamingResponse: true`. **This time the
+   returned body replaced the answer**, and without one the client got `{}`.
+
+The log message and the elicitation reached the client unchanged, and the
+function never got their bodies. So the first event of a stream, whatever it is,
+seems to cause a run without a body, and an answer after it one with a body.
+
+**Here:** the same. Our own choices, see also [Still unmeasured](#still-unmeasured):
+
+- If the second run fails, the failure is sent as the answer to the request, and
+  the stream ends.
+- `mcp: {}` in the first run passes the event on.
 - Methods other than `tools/call`, and `isError` results of MCP servers, are
   answered as JSON when there is a RESPONSE interceptor, unless something was
   streamed before the answer. Without one, SSE is used for them as before.
@@ -416,7 +413,6 @@ a single event were measured.
 - For SigV4 targets the request goes out unsigned. AWS may have added its other
   signature headers.
 - A returned response header is accepted if any target allowlists it.
-- GET and DELETE requests do not run interceptors.
 
 ## Creating targets
 
@@ -424,8 +420,39 @@ a single event were measured.
   (`Header 'X' is restricted and cannot be configured`), and so are names that
   differ only in case (`Duplicate header name`).
 - 11 headers were accepted, although the documentation says 10.
-- A top-level `array` input schema was accepted. An unknown schema type was
-  rejected.
 
-**Here:** the rejected ones are config or `lcgw preflight` errors, the accepted
-ones preflight warnings.
+| | Refused | Accepted |
+|---|---|---|
+| every target | names not matching `([0-9a-zA-Z][-]?){1,100}`, such as with an underscore; a name that is taken | |
+| MCP server | an endpoint that is not `https` | |
+| Lambda | no tools; two tools of the same name; an unknown schema type | tool names with spaces, `!`, `.`, `/`, `___` or 130 characters; empty descriptions; `required` naming an unknown property; arrays without `items`; odd property names; a top-level `array` schema |
+| OpenAPI | no or a repeated `operationId`; no server, or one that is not `https`; Swagger 2.0; a `oneOf` as the body's schema; request bodies other than JSON, XML and the two form types; an allowlisted header that the spec defines | `anyOf` in a property; recursive `$ref`; 3.1.0; server variables; two servers; security schemes; callbacks; operations without responses |
+| interceptors | two for REQUEST | one for REQUEST and one for RESPONSE |
+
+**Here:** what AWS refuses is a config error or an ERROR of `lcgw preflight`.
+What it accepts has no finding, except a WARN for more than 10 headers and for a
+top-level type other than `object`, and a NOTICE for `anyOf`, `allOf` and
+callbacks, which AWS documents as unsupported.
+
+## Still unmeasured
+
+What the emulator does in these cases is our guess:
+
+- **Arguments:** validation for Smithy targets.
+- **Exception level `NONE`:** 5xx errors of OpenAPI targets and Smithy errors are
+  hidden; the `McpException` texts for anything but JSON-RPC errors, 401 and 403
+  are shown; invalid interceptor output is hidden.
+- **OpenAPI:** a recursive `$ref` becomes `{}`. Two parameters of the same name in
+  different places are one argument. Any body that is not an object with
+  properties is the argument `body`. Objects in a query follow `style` and
+  `explode`. A `default` counts for query parameters only. How often AWS retries
+  after a 5xx is unknown. `oneOf` outside a body's top level, links, webhooks and
+  unusual parameter styles are preflight warnings from the documentation.
+- **Smithy:** `errorType` ignores `x-amzn-errortype` and `__type`. `Message` counts
+  as `message`. `service` is the signing name, or else the endpoint prefix.
+- **MCP servers:** whether creation or name decides who serves a shared URI. What
+  becomes of an elicitation if the client accepts JSON only; here it is refused.
+- **Interceptors:** a failure in the run for an answer after other events; the
+  behavior for MCP tool errors and methods other than `tools/call` in streams;
+  `gatewayRequest` after a REQUEST interceptor changed the request; whether
+  RESPONSE runs after REQUEST failed; an output without `mcp`.

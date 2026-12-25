@@ -555,7 +555,7 @@ def test_preflight_names_operations_aws_sends_differently(member, differs):
 
 
 def test_preflight_smithy_is_deployable_and_size_checked():
-    server = {"supported_versions": ["2025-11-25"]}
+    server = {"supported_versions": ["2025-11-25"], "stateless": False}
     cfg = GatewayConfig.model_validate(
         {
             "server": server,
