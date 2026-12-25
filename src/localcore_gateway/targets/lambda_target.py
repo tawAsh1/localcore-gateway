@@ -5,7 +5,8 @@ event payload**, and passes a faithful ``context.client_context.custom`` map.
 Per the AWS docs the custom map contains, notably,
 ``bedrockAgentCoreToolName`` = the **prefixed** ``<target>___<tool>`` name
 (the handler is expected to strip the ``___`` prefix itself), plus message /
-request / mcp-message / gateway / target identifiers. One Lambda target can
+request / mcp-message / gateway / target identifiers, and the propagated
+headers and query parameters when there are any. One Lambda target can
 back many tools; the handler branches on the (stripped) tool name. The
 Lambda's return value becomes the MCP tool result.
 """
@@ -17,6 +18,7 @@ from typing import Any
 
 from localcore_gateway.config import GatewayConfig, LambdaTargetConfig
 from localcore_gateway.lambda_emu import make_invoker
+from localcore_gateway.propagation import Exchange
 from localcore_gateway.targets.base import NAME_SEP, Target, ToolDef, ToolOutcome
 
 
@@ -57,6 +59,7 @@ class LambdaTarget(Target):
                 is_error=True,
             )
 
+        exchange = Exchange(self._cfg.metadata_configuration, self._cfg.name)
         # AgentCore contract (AWS docs): event == tool arguments; the custom
         # map carries the **prefixed** tool name (handler strips `___`) plus
         # the documented identifiers, so handlers written to the AWS
@@ -68,6 +71,7 @@ class LambdaTarget(Target):
             "bedrockAgentCoreGatewayId": self._gateway_id,
             "bedrockAgentCoreTargetId": self._cfg.name,
             "bedrockAgentCoreToolName": f"{self._cfg.name}{NAME_SEP}{tool_name}",
+            **exchange.client_context(self._cfg.lambda_.propagated_headers_encoding),
         }
         try:
             result = await self._invoker.invoke(arguments, client_context=client_context)

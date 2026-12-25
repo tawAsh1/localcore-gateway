@@ -21,6 +21,7 @@ reload; it reads the config path from ``$LCGW_CONFIG``.
 from __future__ import annotations
 
 import json
+import logging
 import os
 from typing import Any
 
@@ -32,6 +33,17 @@ from localcore_gateway.accept import AcceptCompatMiddleware
 from localcore_gateway.config import GatewayConfig, load_config
 from localcore_gateway.gateway import build_gateway, sync_targets
 from localcore_gateway.history import InvocationLog
+from localcore_gateway.request_context import ResponseHeadersMiddleware
+
+
+def _hide_query(record: logging.LogRecord) -> bool:
+    """Keep the MCP endpoint's query parameters, which can be secrets, out of uvicorn's access log."""
+    args = record.args
+    if isinstance(args, tuple) and len(args) == 5 and isinstance(args[2], str):
+        path, sep, _query = args[2].partition("?")
+        if sep and not path.startswith("/-/"):
+            record.args = (*args[:2], f"{path}?...", *args[3:])
+    return True
 
 
 def build_app(cfg: GatewayConfig) -> tuple[Any, Any, list[Any]]:
@@ -68,12 +80,18 @@ def build_app(cfg: GatewayConfig) -> tuple[Any, Any, list[Any]]:
     # and SSE-streamed responses, so mid-call notifications and
     # elicitation/sampling passthrough can flow. `server.stateless: true`
     # restores the pre-May-2026 behavior (buffered JSON, no sessions).
+    #
+    # Like AWS, serve any Accept header; the SDK alone answers 406.
+    middleware = [Middleware(AcceptCompatMiddleware, path=cfg.server.path)]
+    # Only when needed, since it holds back the start of SSE responses.
+    if any(t.type != "mock" and t.metadata_configuration.allowed_response_headers for t in cfg.targets):
+        middleware.insert(0, Middleware(ResponseHeadersMiddleware, path=cfg.server.path))
+    logging.getLogger("uvicorn.access").addFilter(_hide_query)
     app = mcp.http_app(
         path=cfg.server.path,
         json_response=cfg.server.stateless,
         stateless_http=cfg.server.stateless,
-        # Like AWS, serve any Accept header; the SDK alone answers 406.
-        middleware=[Middleware(AcceptCompatMiddleware, path=cfg.server.path)],
+        middleware=middleware,
     )
     return app, mcp, targets
 
