@@ -5,11 +5,12 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field, model_validator
+from pydantic import AfterValidator, BaseModel, Field, model_validator
 from pydantic.json_schema import SkipJsonSchema
 
 # `${NAME}` (expanded from the environment) or `$${NAME}` (escape: literal
@@ -42,6 +43,99 @@ def _expand_env(node: Any) -> Any:
     if isinstance(node, dict):
         return {k: _expand_env(v) for k, v in node.items()}
     return node
+
+
+# Headers AgentCore refuses to propagate ("Header restrictions" in the devguide's
+# gateway-headers page; its HTTP/2 pseudo-headers already fail the name pattern).
+_RESTRICTED_HEADERS = frozenset(
+    """
+    authorization proxy-authorization www-authenticate accept accept-charset accept-encoding accept-language
+    content-type content-length content-encoding content-language content-location content-range cache-control
+    etag expires if-match if-modified-since if-none-match if-range if-unmodified-since last-modified pragma vary
+    connection keep-alive proxy-connection upgrade host user-agent referer from range accept-ranges
+    transfer-encoding te trailer server date location retry-after set-cookie cookie content-security-policy
+    content-security-policy-report-only strict-transport-security x-content-type-options x-frame-options
+    x-xss-protection referrer-policy permissions-policy cross-origin-embedder-policy cross-origin-opener-policy
+    cross-origin-resource-policy access-control-allow-origin access-control-allow-methods
+    access-control-allow-headers access-control-allow-credentials access-control-expose-headers
+    access-control-max-age access-control-request-method access-control-request-headers origin accept-ch
+    accept-ch-lifetime dpr width viewport-width downlink ect rtt save-data clear-site-data feature-policy
+    expect-ct public-key-pins public-key-pins-report-only x-forwarded-for x-forwarded-host x-forwarded-proto
+    x-real-ip x-requested-with x-csrf-token cf-ray cf-connecting-ip x-amz-cf-id x-cache x-served-by link
+    sec-websocket-key sec-websocket-accept sec-websocket-version sec-websocket-protocol sec-websocket-extensions
+    """.split()  # noqa: SIM905  # as a list: 90+ lines
+)
+_HEADER_NAME = re.compile(r"[a-zA-Z0-9_-]+")
+_AMZN_PREFIX = "x-amzn-"
+_AMZN_ALLOWED_PREFIX = "x-amzn-bedrock-agentcore-runtime-custom-"
+# Set by SigV4 signing.
+_SIGV4_HEADERS = ("x-amz-date", "x-amz-security-token", "x-amz-content-sha256")
+
+
+def _check_header_name(name: str) -> str:
+    lower = name.lower()
+    if not _HEADER_NAME.fullmatch(name):
+        raise ValueError(f"{name!r}: only letters, digits, hyphens and underscores are allowed")
+    if lower in _RESTRICTED_HEADERS:
+        raise ValueError(f"{name!r} is a restricted header, which AgentCore does not propagate")
+    if lower.startswith(_AMZN_PREFIX) and not lower.startswith(_AMZN_ALLOWED_PREFIX):
+        raise ValueError(f"{name!r}: X-Amzn-* headers cannot be propagated, except {_AMZN_ALLOWED_PREFIX}*")
+    return name
+
+
+def _check_parameter_name(name: str) -> str:
+    if not _HEADER_NAME.fullmatch(name):
+        raise ValueError(f"{name!r}: only letters, digits, hyphens and underscores are allowed")
+    return name
+
+
+_PropagatedHeader = Annotated[str, Field(min_length=1, max_length=100), AfterValidator(_check_header_name)]
+_PropagatedParameter = Annotated[str, Field(min_length=1, max_length=40), AfterValidator(_check_parameter_name)]
+
+
+class MetadataConfiguration(BaseModel):
+    """What a target propagates (AgentCore ``metadataConfiguration``). Nothing by default."""
+
+    allowed_request_headers: list[_PropagatedHeader] = Field(
+        default_factory=list,
+        max_length=10,
+        description="Client request headers sent on to the target (case-insensitive).",
+    )
+    allowed_response_headers: list[_PropagatedHeader] = Field(
+        default_factory=list,
+        max_length=10,
+        description="Target response headers returned to the client (case-insensitive).",
+    )
+    allowed_query_parameters: list[_PropagatedParameter] = Field(
+        default_factory=list,
+        max_length=10,
+        description="Query parameters of the gateway URL sent on to the target (case-sensitive).",
+    )
+
+    # A typo here would silently propagate nothing.
+    model_config = {"extra": "forbid"}
+
+    def __bool__(self) -> bool:
+        return bool(self.allowed_request_headers or self.allowed_response_headers or self.allowed_query_parameters)
+
+    def reject_request_headers(self, names: Iterable[str], why: str) -> None:
+        """Raise if one of ``names`` is allowlisted; ``why`` completes the message."""
+        taken = {n.lower() for n in names}
+        for name in self.allowed_request_headers:
+            if name.lower() in taken:
+                raise ValueError(f"metadata_configuration.allowed_request_headers: {name!r} {why}")
+
+    def check_auth(self, auth: Any) -> None:
+        """Raise if a value the target's outbound ``auth`` sets is allowlisted."""
+        if auth.type == "sigv4":
+            self.reject_request_headers(_SIGV4_HEADERS, "is set by the target's SigV4 auth")
+        elif auth.type == "apikey" and auth.in_ == "header":
+            self.reject_request_headers([auth.name], "is the header of the target's API key")
+        elif auth.type == "apikey" and auth.name in self.allowed_query_parameters:
+            raise ValueError(
+                f"metadata_configuration.allowed_query_parameters: {auth.name!r} is the parameter of the "
+                "target's API key"
+            )
 
 
 class LambdaFunctionConfig(BaseModel):
@@ -100,6 +194,11 @@ class LambdaFunctionConfig(BaseModel):
         "to the config file's directory.",
     )
     region: str = "us-east-1"
+    propagated_headers_encoding: Literal["JSON_NESTED", "JSON_STRING"] = Field(
+        default="JSON_NESTED",
+        description="Form of the propagated headers and query parameters in the client context (AgentCore "
+        "`propagatedHeadersEncoding`): nested objects, or JSON strings for strongly typed runtimes such as Java.",
+    )
 
     @model_validator(mode="after")
     def _check_backend(self) -> LambdaFunctionConfig:
@@ -144,6 +243,10 @@ class LambdaTargetConfig(BaseModel):
         "{name, description, inputSchema} OR a single such object. Merged "
         "with inline `tools` (inline wins on name clash). Relative to the "
         "config file's directory.",
+    )
+    metadata_configuration: MetadataConfiguration = Field(
+        default_factory=MetadataConfiguration,
+        description="Headers and query parameters to propagate (AgentCore `metadataConfiguration`).",
     )
 
     model_config = {"populate_by_name": True}
@@ -199,11 +302,16 @@ class OpenAPITargetConfig(BaseModel):
     )
     timeout_sec: float = 30.0
     auth: OpenAPIAuthConfig = Field(default_factory=OpenAPIAuthConfig)
+    metadata_configuration: MetadataConfiguration = Field(
+        default_factory=MetadataConfiguration,
+        description="Headers and query parameters to propagate (AgentCore `metadataConfiguration`).",
+    )
 
     @model_validator(mode="after")
     def _check_spec(self) -> OpenAPITargetConfig:
         if bool(self.spec) == bool(self.spec_file):
             raise ValueError("exactly one of `spec` / `spec_file` is required")
+        self.metadata_configuration.check_auth(self.auth)
         return self
 
 
@@ -274,6 +382,10 @@ class MCPTargetConfig(BaseModel):
         description="AgentCore `resourcePriority` analog: when several targets expose the same "
         "resource URI, the lowest value wins (ties: config order). Range and default match AWS.",
     )
+    metadata_configuration: MetadataConfiguration = Field(
+        default_factory=MetadataConfiguration,
+        description="Headers and query parameters to propagate (AgentCore `metadataConfiguration`).",
+    )
 
     @model_validator(mode="after")
     def _check_transport(self) -> MCPTargetConfig:
@@ -284,6 +396,10 @@ class MCPTargetConfig(BaseModel):
                 raise ValueError("mcp target: `headers` requires `url` (stdio `command` mode has no HTTP headers)")
             if self.auth.type != "none":
                 raise ValueError("mcp target: `auth` requires `url` (stdio `command` mode has no HTTP auth)")
+            if self.metadata_configuration:
+                raise ValueError(
+                    "mcp target: `metadata_configuration` requires `url` (stdio `command` mode has no HTTP headers)"
+                )
         else:
             if self.env:
                 raise ValueError("mcp target: `env` requires `command` (stdio-only; not applicable to `url`)")
@@ -291,6 +407,7 @@ class MCPTargetConfig(BaseModel):
                 raise ValueError("mcp target: `env_file` requires `command` (stdio-only; not applicable to `url`)")
             if self.cwd:
                 raise ValueError("mcp target: `cwd` requires `command` (stdio-only; not applicable to `url`)")
+        self.metadata_configuration.check_auth(self.auth)
         return self
 
 
@@ -348,6 +465,15 @@ class AWSGatewayTargetConfig(BaseModel):
         description="AgentCore `resourcePriority` analog: when several targets expose the same "
         "resource URI, the lowest value wins (ties: config order). Range and default match AWS.",
     )
+    metadata_configuration: MetadataConfiguration = Field(
+        default_factory=MetadataConfiguration,
+        description="Headers and query parameters to propagate (AgentCore `metadataConfiguration`).",
+    )
+
+    @model_validator(mode="after")
+    def _check_metadata(self) -> AWSGatewayTargetConfig:
+        self.metadata_configuration.check_auth(self.auth)
+        return self
 
 
 class MockErrorSpec(BaseModel):
@@ -458,11 +584,16 @@ class SmithyTargetConfig(BaseModel):
     base_url: str = Field(description="The service endpoint. Required: endpoint rule sets are not implemented locally.")
     timeout_sec: float = 30.0
     auth: SmithyAuthConfig = Field(default_factory=SmithyAuthConfig)
+    metadata_configuration: MetadataConfiguration = Field(
+        default_factory=MetadataConfiguration,
+        description="Headers and query parameters to propagate (AgentCore `metadataConfiguration`).",
+    )
 
     @model_validator(mode="after")
     def _check_model(self) -> SmithyTargetConfig:
         if bool(self.model) == bool(self.model_file):
             raise ValueError("exactly one of `model` / `model_file` is required")
+        self.metadata_configuration.check_auth(self.auth)
         return self
 
 

@@ -35,6 +35,8 @@ AgentCore Gateway には公式のローカルエミュレータがありませ�
 - **MCP パススルーターゲット**:別の MCP サーバーのカタログ全体をプロキシします。
   ツールに加えて**プロンプト**(`target___prompt`。AWS が文書化している命名規約)と**リソース**(URI は無加工。同じ URI を複数ターゲットが公開する場合は AgentCore の `resourcePriority` に相当する `resource_priority` でルーティング)も対象で、`prompts/get` と `resources/read` は上流へライブ転送されます。
   Streamable HTTP が AgentCore に忠実なモードで、ローカル専用の便宜機能として stdio の `command` モードもあります(AWS 側に対応物なし)。
+- **ヘッダーとクエリパラメーターの伝播**:ターゲットへ渡すクライアントのリクエストヘッダーとクエリパラメーター、クライアントへ返すレスポンスヘッダーを、ターゲットごとの許可リストで指定します(AgentCore の `metadataConfiguration` に相当)。
+  デフォルトでは何も転送しません。
 - **ターゲット再同期**:`lcgw sync` は `SynchronizeGatewayTargets` の対応物で、稼働中のゲートウェイ上で MCP ターゲットが上流のカタログを再発見します。
   再起動は不要です(AWS の非同期 202 スタイル API と違い、同期実行)。
   さらに AWS 側に対応物のない開発ループ用のおまけとして、`lcgw tail` が全ツール呼び出しをライブ表示します。
@@ -177,6 +179,8 @@ lambda:
   Lambda の同時実行環境スケーリングは模していません。
 - `sam` の呼び出しごとのログは `sam local` のコンソールに出ます(Invoke API の外側です)。
 - AgentCore 組み込みのセマンティックツール検索(`x_amz_bedrock_agentcore_search`)は未実装です(意図的な省略)。
+- ゲートウェイインターセプターは未実装です。
+  そのため、ターゲットへ送る `Authorization` ヘッダーは設定済みのアウトバウンド認証からのみ付与されます。
 - 本物のターゲット種別 4 つ(Lambda、OpenAPI、Smithy、MCP パススルー)をすべて実装済みです(加えてローカル専用の AWS ゲートウェイパススルーとモックターゲット)。
   Smithy はローカルでは任意の restJson1 モデルを受け付け(AWS はカスタムモデルを AWS サービスに制限)、エンドポイントルールセット未実装のため `base_url` が必須です。
   アウトバウンド認証(OpenAPI と MCP パススルー共通)は静的 API キー(ヘッダーまたはクエリ)とベアラートークンをカバーします。

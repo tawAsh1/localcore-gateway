@@ -55,13 +55,19 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
+import json
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
 
+import httpx
 from fastmcp import Client
 from fastmcp.client.elicitation import ElicitResult
 from fastmcp.client.transports import ClientTransport, StdioTransport, StreamableHttpTransport
 from fastmcp.server.dependencies import get_context
+from mcp import ClientSession
+from mcp.shared._httpx_utils import create_mcp_http_client
 from mcp.shared.exceptions import McpError
 from mcp.types import (
     METHOD_NOT_FOUND,
@@ -73,6 +79,7 @@ from mcp.types import (
 from pydantic import ValidationError
 
 from localcore_gateway.config import GatewayConfig, MCPTargetConfig
+from localcore_gateway.propagation import MCP_CONNECTION_HEADERS, Exchange, active_exchange, instrument
 from localcore_gateway.targets.base import PromptDef, ResourceDef, Target, ToolDef, ToolOutcome
 
 # Same outbound-auth semantics as OpenAPI targets (bearer / API key in a
@@ -127,6 +134,74 @@ def _first_url_elicitation(error: ErrorData) -> ElicitRequestURLParams | None:
             continue
         return ElicitRequestURLParams(message=e.message, url=e.url, elicitationId=e.elicitationId)
     return None
+
+
+# The requests made on behalf of one client request. All others (initialize,
+# discovery, notifications) serve every client of the shared session.
+_CALLS = frozenset({"tools/call", "prompts/get", "resources/read"})
+
+
+class PropagatingHttpTransport(StreamableHttpTransport):
+    """Streamable HTTP that sends each call with its own caller's propagated values.
+
+    Concurrent callers share the session, and the MCP SDK does the HTTP
+    exchange in the session's task, where the caller's context is not
+    visible. The JSON-RPC request ID, unique within the session, connects the
+    two: noted here when the caller's request is issued, looked up when that
+    very message is POSTed.
+    """
+
+    def __init__(
+        self,
+        url: str,
+        headers: dict[str, str],
+        auth: httpx.Auth | None = None,
+        signer: httpx.Auth | None = None,
+    ) -> None:
+        super().__init__(url, headers=headers, auth=auth, httpx_client_factory=self._make_client)
+        self._signer = signer
+        self._in_flight: dict[Any, Exchange] = {}
+
+    def _make_client(
+        self,
+        headers: dict[str, str] | None = None,
+        timeout: httpx.Timeout | None = None,
+        auth: httpx.Auth | None = None,
+        **_kwargs: Any,  # follow_redirects: already the default of create_mcp_http_client
+    ) -> httpx.AsyncClient:
+        return instrument(
+            create_mcp_http_client(headers=headers, timeout=timeout, auth=auth),
+            self.url,
+            find=self._find,
+            signer=self._signer,
+            skip=MCP_CONNECTION_HEADERS,
+        )
+
+    def _find(self, request: httpx.Request) -> Exchange | None:
+        if request.method != "POST" or not self._in_flight:
+            return None
+        message = json.loads(request.content)
+        # Our answers to upstream requests carry the upstream's IDs, not ours.
+        return self._in_flight.get(message.get("id")) if message.get("method") in _CALLS else None
+
+    @contextlib.asynccontextmanager
+    async def connect_session(self, **session_kwargs: Any) -> AsyncIterator[ClientSession]:
+        async with super().connect_session(**session_kwargs) as session:
+            send = session.send_request
+
+            async def send_request(request: Any, *args: Any, **kwargs: Any) -> Any:
+                exchange = active_exchange()
+                if exchange is None or request.root.method not in _CALLS:
+                    return await send(request, *args, **kwargs)
+                request_id = session._request_id  # noqa: SLF001  # the ID `send` takes, before it first suspends
+                self._in_flight[request_id] = exchange
+                try:
+                    return await send(request, *args, **kwargs)
+                finally:
+                    del self._in_flight[request_id]
+
+            session.send_request = send_request
+            yield session
 
 
 @dataclass
@@ -188,7 +263,7 @@ class MCPTarget(Target):
     def _transport(self, *, keep_alive: bool = True) -> ClientTransport:
         cfg = self._cfg
         if cfg.url:
-            return StreamableHttpTransport(cfg.url, headers=dict(cfg.headers), auth=_build_auth(cfg.auth))
+            return PropagatingHttpTransport(cfg.url, headers=dict(cfg.headers), auth=_build_auth(cfg.auth))
         return StdioTransport(
             command=self._gw.resolved_command(cfg),
             args=cfg.args,
@@ -360,6 +435,14 @@ class MCPTarget(Target):
             related_request_id=ctx.request_id,
         )
 
+    def _exchange(self) -> Exchange:
+        """This call's propagation.
+
+        Enter it only once the client is connected: the session's task keeps
+        a copy of the context it was started in.
+        """
+        return Exchange(self._cfg.metadata_configuration, self._cfg.name)
+
     async def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> ToolOutcome:
         if tool_name not in self._tools:
             return ToolOutcome(
@@ -390,7 +473,8 @@ class MCPTarget(Target):
             # call_tool_mcp (not call_tool): the raw protocol result carries
             # isError as data instead of raising, which maps 1:1 onto
             # ToolOutcome.
-            res = await client.call_tool_mcp(tool_name, arguments, progress_handler=progress_handler)
+            with self._exchange():
+                res = await client.call_tool_mcp(tool_name, arguments, progress_handler=progress_handler)
         except Exception as exc:  # noqa: BLE001  # any failure -> tool error
             payload: dict[str, Any] = {"errorMessage": str(exc), "errorType": type(exc).__name__}
             elicitation = _first_url_elicitation(exc.error) if isinstance(exc, McpError) else None
@@ -415,12 +499,14 @@ class MCPTarget(Target):
     async def get_prompt(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
         """``prompts/get``, proxied live to the upstream (AgentCore behavior)."""
         client = await self._connected_client()
-        return await client.get_prompt(name, arguments)
+        with self._exchange():
+            return await client.get_prompt(name, arguments)
 
     async def read_resource(self, uri: str) -> Any:
         """``resources/read``, proxied live to the upstream."""
         client = await self._connected_client()
-        return await client.read_resource(uri)
+        with self._exchange():
+            return await client.read_resource(uri)
 
     async def aclose(self) -> None:
         async with self._lock:

@@ -54,6 +54,10 @@ is for the *Runtime*, not the Gateway). This fills that gap.
   `resources/read` forwarded live. Streamable HTTP is the AgentCore-faithful
   mode; a local stdio `command` mode is also available as a local-only
   convenience (no AWS analog).
+- **Header and query parameter propagation** — a per-target allowlist
+  (AgentCore's `metadataConfiguration`) of client request headers and query
+  parameters to send on to the target, and of response headers to return.
+  Nothing is forwarded by default.
 - **Target re-sync** — `lcgw sync` is the `SynchronizeGatewayTargets` analog:
   MCP targets re-discover their upstream catalog on a running gateway, no
   restart (synchronous, unlike AWS's async 202-style API). Plus a dev-loop
@@ -208,6 +212,8 @@ tools; the handler branches on `bedrockAgentCoreToolName`.
   Invoke API).
 - AgentCore's builtin semantic tool search (`x_amz_bedrock_agentcore_search`)
   is **not implemented** (intentionally omitted).
+- Gateway interceptors are **not implemented**, so a target's `Authorization`
+  header can only come from its configured outbound auth.
 - All four real target types are implemented — **Lambda**, **OpenAPI**,
   **Smithy**, and **MCP-passthrough** — plus the local-only **AWS-gateway
   passthrough** and **mock** targets. Outbound auth (OpenAPI and

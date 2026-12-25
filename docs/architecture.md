@@ -25,7 +25,7 @@ GatewayTool.dispatch  →  Target.call_tool(tool, arguments)
    ▼
 LambdaTarget
    │  event          = tool arguments
-   │  client_context = {bedrockAgentCoreToolName: <tool>, ...}
+   │  client_context = {bedrockAgentCoreToolName: <target>___<tool>, ...}
    ▼
 LambdaInvoker  ──┬── native  (subprocess worker per target, no Docker)
                  └── sam     (sam local start-lambda → real Lambda runtime)
@@ -39,9 +39,11 @@ return value  →  MCP tool result   (errors → MCP isError / ToolError;
 | AgentCore Gateway | Here |
 |---|---|
 | MCP Streamable HTTP at `/mcp`, sessions (`Mcp-Session-Id`) + SSE streaming (since May 2026) | `FastMCP.http_app(path="/mcp")` in session/SSE mode by default; `server.stateless: true` restores the pre-May-2026 buffered-JSON behavior |
+| Response form follows `Accept`: SSE for clients that accept `text/event-stream`, one buffered JSON response for all others | `accept.AcceptCompatMiddleware` in front of the MCP SDK, which alone answers 406 (see [connecting-agents.md](connecting-agents.md#raw-http-the-accept-header)) |
+| `metadataConfiguration`: allowlisted request headers, query parameters and response headers propagated per target; `propagatedHeadersEncoding` for Lambda | `metadata_configuration` / `lambda.propagated_headers_encoding`; see [Propagation](#header-and-query-parameter-propagation) |
 | Tool naming `target___tool` | `gateway.NAME_SEP = "___"`, one MCP tool per `(target, tool)` |
 | Lambda target: args as event | `LambdaTarget.call_tool` passes `arguments` as the Lambda `event` |
-| `context.client_context.custom['bedrockAgentCoreToolName']` | injected by `LambdaTarget` (plus `bedrockAgentCoreGatewayId`, `bedrockAgentCoreTargetName`) |
+| `context.client_context.custom['bedrockAgentCoreToolName']` | injected by `LambdaTarget` (plus `bedrockAgentCoreGatewayId`, `bedrockAgentCoreTargetId`, …) |
 | Lambda return → tool result | `gateway._to_tool_result` (dict → structured content) |
 | `toolSchema.inlinePayload` | each `ToolSpec.input_schema` in config |
 | Inbound authorizer (OAuth/JWT \| IAM) | **not implemented** — no inbound auth (local dev tool) |
@@ -67,12 +69,40 @@ for `lcgw tail`) lives outside the MCP path on the same app. It is local-only
 and unauthenticated by design (see SECURITY.md); AgentCore's control plane is
 a separate API, so it has no wire-level analog.
 
+## Header and query parameter propagation
+
+[configuration.md](configuration.md#metadata_configuration-metadataconfiguration)
+describes the behavior; this is how it is built.
+
+- **`request_context`** is where targets get the client's request from:
+  `current_request()`, which is `None` outside HTTP. `use_request()` replaces
+  what it returns, for layers that change headers between client and target.
+- **`propagation.Exchange`** holds what one call propagates. It is resolved
+  from the allowlist in the caller's context, when the target is called.
+- **HTTP targets** apply it in a transport wrapped around httpx's own. httpx
+  logs request URLs and puts them in exceptions; both happen above that
+  layer, so propagated values reach neither the logs nor the invocation
+  history. SigV4 signs in the same place, over the request as sent.
+- **MCP targets** share one upstream session between all callers, and the MCP
+  SDK POSTs from that session's task, which cannot see who is calling. Each
+  call is therefore registered under its JSON-RPC request ID, and the
+  transport looks up the ID found in the message it is about to send. Requests
+  that serve every caller (`initialize`, discovery, notifications) are never
+  registered.
+- **Response headers** travel back through an object in the ASGI scope.
+  `ResponseHeadersMiddleware` holds back the start of the response until the
+  first body chunk, because an SSE response otherwise starts before the tool
+  runs. It is only installed when a target allowlists response headers.
+
 ## Component map
 
 | Module | Responsibility |
 |---|---|
 | `localcore_gateway.config` | YAML → validated pydantic models (`GatewayConfig`, …) |
 | `localcore_gateway.gateway` | builds the FastMCP server, `GatewayTool`, target aggregation |
+| `localcore_gateway.accept` | serves MCP POSTs whatever their `Accept` header (SSE, or buffered JSON) |
+| `localcore_gateway.request_context` | the client's HTTP request as targets see it, and the headers going back |
+| `localcore_gateway.propagation` | applies a target's `metadata_configuration` to one call; the httpx transport that adds the values and signs |
 | `localcore_gateway.targets.base` | `Target` interface, `ToolDef`, `ToolOutcome` |
 | `localcore_gateway.targets.lambda_target` | AgentCore MCP ↔ Lambda translation |
 | `localcore_gateway.targets.openapi_target` | OpenAPI → MCP (FastMCP engine, verbatim `operationId` naming, outbound auth) |
@@ -155,6 +185,10 @@ a separate API, so it has no wire-level analog.
   (`server.history` entries, 4 KB per args/payload preview) — no
   persistence, gone on restart. It records tool calls only; `prompts/get`
   and `resources/read` passthroughs are not recorded.
+- Propagated values are sent with `tools/call`, `prompts/get` and
+  `resources/read`, not with the `initialize` of the shared upstream session.
+  Interceptors are not implemented, so nothing can supply an `Authorization`
+  header for a target.
 - Sessions are the MCP SDK's in-memory ones: no per-user scoping and no
   1-hour timeout emulation (AWS scopes sessions per authenticated user).
   URL-mode `elicitation/create` passthrough is unsupported (the `-32042`

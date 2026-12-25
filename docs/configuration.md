@@ -109,6 +109,7 @@ these.
 | `lambda` | object | required | the Lambda behind this target (below) |
 | `tools` | list | `[]` | inline tool specs (below) |
 | `tool_schema_file` | string | – | path to a JSON file of tool specs (AgentCore `toolSchema.inlinePayload` shape) — a **list** or a **single** tool-spec object. Merged with `tools`; inline wins on name clash. Relative to the config dir |
+| `metadata_configuration` | object | – | headers and query parameters to propagate ([below](#metadata_configuration-metadataconfiguration)) |
 
 At least one of `tools` / `tool_schema_file` is required.
 
@@ -131,6 +132,7 @@ parameter serializers are unsupported upstream).
 | `base_url` | string | spec `servers[0].url` | override the API base URL |
 | `timeout_sec` | float | `30.0` | per-request timeout |
 | `auth` | object | `{type: none}` | outbound auth (below) |
+| `metadata_configuration` | object | – | headers and query parameters to propagate ([below](#metadata_configuration-metadataconfiguration)) |
 
 Exactly one of `spec` / `spec_file` is required.
 
@@ -187,10 +189,11 @@ Exactly one of `url` / `command` is required.
 | `timeout_sec` | float | `30.0` | per-request timeout |
 | `tools` | list[string] | `[]` | optional allowlist of upstream tool names to expose; unlisted tools are hidden. A name not found on the upstream server is a config-time error. **Tools only** — prompts/resources are never filtered |
 | `resource_priority` | int (0–1000) | `1000` | AgentCore `resourcePriority` analog (same range and default): when several targets expose the same resource URI, the **lowest** value serves it (below) |
+| `metadata_configuration` | object | – | headers and query parameters to propagate ([below](#metadata_configuration-metadataconfiguration)) |
 
 Validation rejects mixed-mode fields rather than silently ignoring them:
-`headers` / `auth` require `url` (stdio has no HTTP headers/auth); `env` /
-`env_file` / `cwd` require `command` (not applicable to `url`).
+`headers` / `auth` / `metadata_configuration` require `url` (stdio has no
+HTTP headers); `env` / `env_file` / `cwd` require `command` (not applicable to `url`).
 
 ### Tool metadata & results
 
@@ -345,6 +348,7 @@ as `mcp` targets (above).
 | `timeout_sec` | float | `30.0` | per-request timeout |
 | `tools` | list[string] | `[]` | optional allowlist of remote tool names (already-prefixed form). Tools only — prompts/resources are never filtered |
 | `resource_priority` | int (0–1000) | `1000` | same semantics as on `mcp` targets |
+| `metadata_configuration` | object | – | headers and query parameters to propagate ([below](#metadata_configuration-metadataconfiguration)) |
 
 Everything else (eager discovery of tools/prompts/resources, one persistent
 re-opened session, `lcgw sync` re-discovery, error mapping) behaves exactly
@@ -443,6 +447,7 @@ accepted, while AWS restricts custom models to AWS services and ships
 | `base_url` | string | required | the service endpoint (no endpoint rule sets locally) |
 | `timeout_sec` | float | `30.0` | per-request timeout |
 | `auth` | object | `{type: none}` | outbound auth (below) |
+| `metadata_configuration` | object | – | headers and query parameters to propagate ([below](#metadata_configuration-metadataconfiguration)) |
 
 **Schema conversion:** structures (member `smithy.api#documentation` /
 `#required` / `#default` respected), primitives, lists, maps, enums
@@ -499,6 +504,7 @@ targets:
 | `timeout_sec` | float | `30.0` | all (native hard-kills the worker; aws: the boto3 read timeout) |
 | `env` | map<str,str> | `{}` | native/sam (process env during invoke) |
 | `env_file` | string | – | **native**: `.env`-style file merged into the invoke env; `env` overrides it. Relative to the config dir |
+| `propagated_headers_encoding` | `JSON_NESTED` \| `JSON_STRING` | `JSON_NESTED` | all: form of the propagated fields in the client context (AgentCore `propagatedHeadersEncoding`; see [lambda-handlers.md](lambda-handlers.md#propagated-headers-and-query-parameters)) |
 | `region` | string | `us-east-1` | native/sam: ARN / `AWS_REGION`; **aws**: the boto3 client region |
 
 Validation: `backend: native` requires `handler`; `backend: sam` requires
@@ -516,6 +522,81 @@ AgentCore contract as the other backends — event = tool arguments,
 the usual logs channel (`lcgw invoke` stderr, `lcgw tail`). Retries are
 **disabled** (`max_attempts: 0`): a tool invoke is side-effecting, and
 botocore's silent retry-on-timeout could double-invoke it.
+
+## `metadata_configuration` (`MetadataConfiguration`)
+
+Per target, which parts of the client's HTTP request reach the target and
+which response headers come back: AgentCore's `metadataConfiguration`
+([devguide](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-headers.html)).
+**Nothing is propagated unless listed here.** Available on every target type
+except `mock`.
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `allowed_request_headers` | list[string] | `[]` | client request headers sent on to the target |
+| `allowed_response_headers` | list[string] | `[]` | target response headers returned to the client. No effect on Lambda targets, whose results have no headers |
+| `allowed_query_parameters` | list[string] | `[]` | query parameters of the gateway URL (`/mcp?version=2`) sent on to the target |
+
+```yaml
+targets:
+  - type: openapi
+    name: orders
+    spec_file: orders.yaml
+    metadata_configuration:
+      allowed_request_headers: [x-tenant-id, x-correlation-id]
+      allowed_response_headers: [x-rate-limit-remaining]
+      allowed_query_parameters: [version]
+```
+
+Lambda targets receive the values in the client context
+([lambda-handlers.md](lambda-handlers.md#propagated-headers-and-query-parameters)),
+all others as HTTP headers and query parameters.
+
+**AWS's rules, checked when the config is loaded:**
+
+- At most 10 entries per list, of letters, digits, `-` and `_`; up to 100
+  characters for headers, 40 for query parameters. (AWS documents the
+  character set for headers only; we apply it to query parameters too.)
+- No header from AWS's
+  [restricted list](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-headers.html#gateway-headers-restrictions)
+  (`Authorization`, `Cookie`, `Content-Type`, `X-Forwarded-For`, …), and no
+  `X-Amzn-*` except `X-Amzn-Bedrock-AgentCore-Runtime-Custom-*`.
+- No request header that carries the target's API key or that an operation in
+  its OpenAPI spec or Smithy model declares. We also reject the API key's
+  query parameter, and the headers SigV4 sets on targets that use it.
+
+**At request time:**
+
+- Header names match case-insensitively, query parameter names exactly.
+- Client headers with an underscore in the name are dropped, as on AWS.
+- Header values, in both directions, may be at most 4 KB of printable ASCII.
+  AWS does not document what happens to others. Our choice: the header is
+  **left out**, the call goes ahead, and a WARNING names the header.
+- A client value never replaces one the request already has: tool arguments,
+  static `headers`, `auth`, or the query of the target URL.
+- Cookies a target sets in response to a call with propagated values are
+  discarded, so they are not sent with other callers' requests.
+- With SigV4 auth, propagated values are part of the signature.
+- MCP targets send the values with `tools/call`, `prompts/get` and
+  `resources/read`. Discovery, `lcgw sync` and the `initialize` of the upstream
+  session, which all callers share, carry none. `Mcp-Session-Id`,
+  `Mcp-Protocol-Version` and `Last-Event-ID` belong to a single connection and
+  are not propagated to or from MCP targets even if listed.
+- `lcgw invoke` and direct calls have no HTTP request and propagate nothing.
+
+**Response headers and streaming.** An SSE response normally starts before the
+tool runs. If any target lists `allowed_response_headers`, the gateway holds
+the start back until the first event, usually the result. If something else
+comes first (a notification sent before the target's own response headers
+arrived, or the keep-alive ping after 15 seconds), the stream starts without
+them and a WARNING names the headers left out. Clients that do not accept SSE
+get a buffered response, which always includes them. A header the gateway sets
+itself is never replaced.
+
+Propagated values can be secrets. The gateway keeps them out of its logs and
+the invocation history, and hides the query string of the MCP endpoint in the
+access log. A tool's own result or log output is recorded as usual, even if it
+repeats them.
 
 ## A tool (`ToolSpec`)
 

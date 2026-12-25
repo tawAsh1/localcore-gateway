@@ -34,6 +34,7 @@ from urllib.parse import parse_qsl, quote
 import httpx
 
 from localcore_gateway.config import GatewayConfig, SmithyAuthConfig, SmithyTargetConfig
+from localcore_gateway.propagation import Exchange, instrument
 
 # The `_SigV4Auth` engine is shared with aws-gateway targets; a Smithy target
 # signs for the actual AWS service (auth.service) instead of bedrock-agentcore.
@@ -67,13 +68,12 @@ _PRELUDE = {
 
 
 def _build_smithy_auth(a: SmithyAuthConfig) -> httpx.Auth | None:
-    if a.type == "none":
-        return None
+    """Every auth type but sigv4, which signs in the transport (see `instrument`)."""
     if a.type == "bearer":
         return _ApiKeyAuth("header", "Authorization", f"Bearer {a.value}")
     if a.type == "apikey":
         return _ApiKeyAuth(a.in_, a.name, a.value or "")
-    return _SigV4Auth(a, service=a.service or "", kind="smithy")
+    return None
 
 
 class _Model:
@@ -379,10 +379,28 @@ class SmithyTarget(Target):
             if op.name in self._ops:
                 raise ValueError(f"smithy target {cfg.name!r}: duplicate operation name {op.name!r}")
             self._ops[op.name] = op
-        self._client = httpx.AsyncClient(
-            base_url=cfg.base_url,
-            timeout=cfg.timeout_sec,
-            auth=_build_smithy_auth(cfg.auth),
+            cfg.metadata_configuration.reject_request_headers(
+                (
+                    name
+                    for name in cfg.metadata_configuration.allowed_request_headers
+                    for kind, detail in op.bindings.values()
+                    if (kind == "header" and name.lower() == detail.lower())
+                    or (kind == "prefix_headers" and detail and name.lower().startswith(detail.lower()))
+                ),
+                f"is bound by operation {op.name!r} in the Smithy model",
+            )
+        signer = None
+        if cfg.auth.type == "sigv4":
+            signer = _SigV4Auth(
+                cfg.auth,
+                service=cfg.auth.service or "",
+                kind="smithy",
+                signed_headers=cfg.metadata_configuration.allowed_request_headers,
+            )
+        self._client = instrument(
+            httpx.AsyncClient(base_url=cfg.base_url, timeout=cfg.timeout_sec, auth=_build_smithy_auth(cfg.auth)),
+            cfg.base_url,
+            signer=signer,
         )
 
     @property
@@ -411,7 +429,8 @@ class SmithyTarget(Target):
                 is_error=True,
             )
         try:
-            resp = await self._client.request(**op.request(arguments))
+            with Exchange(self._cfg.metadata_configuration, self._cfg.name):
+                resp = await self._client.request(**op.request(arguments))
         except Exception as exc:  # noqa: BLE001  # any failure -> tool error
             return ToolOutcome(
                 payload={"errorMessage": str(exc), "errorType": type(exc).__name__},

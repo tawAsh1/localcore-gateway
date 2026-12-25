@@ -7,17 +7,22 @@ in a header/query, or a bearer token), the AgentCore credential-provider
 analog.
 
 FastMCP's ``OpenAPIProvider`` does the heavy lifting (spec -> HTTP request
-translation via its ``RequestDirector``). We reuse only that engine: FastMCP's
-own tool naming slugifies/truncates the operationId, which would diverge from
-the real gateway, so we key off the raw ``route.operation_id`` instead and let
-the gateway's aggregation add the ``<target>___`` prefix uniformly.
+translation via its ``RequestDirector``). We reuse only that engine:
+
+* Its tool naming slugifies/truncates the operationId, which would diverge
+  from the real gateway, so we key off the raw ``route.operation_id`` instead
+  and let the gateway's aggregation add the ``<target>___`` prefix uniformly.
+* Its tools forward the client's HTTP headers to the API. AgentCore propagates
+  only allowlisted ones, so we send the request ourselves.
 """
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import httpx
+from fastmcp.exceptions import ValidationError
 from fastmcp.server.providers.openapi import OpenAPIProvider
 
 from localcore_gateway.config import (
@@ -25,6 +30,7 @@ from localcore_gateway.config import (
     OpenAPIAuthConfig,
     OpenAPITargetConfig,
 )
+from localcore_gateway.propagation import Exchange, instrument
 from localcore_gateway.targets.base import Target, ToolDef, ToolOutcome
 
 
@@ -58,10 +64,10 @@ def _build_auth(a: OpenAPIAuthConfig) -> httpx.Auth | None:
 class OpenAPITarget(Target):
     def __init__(self, cfg: OpenAPITargetConfig, gw: GatewayConfig) -> None:
         self._cfg = cfg
-        self._client = httpx.AsyncClient(
-            base_url=gw.openapi_base_url(cfg),
-            timeout=cfg.timeout_sec,
-            auth=_build_auth(cfg.auth),
+        base_url = gw.openapi_base_url(cfg)
+        self._client = instrument(
+            httpx.AsyncClient(base_url=base_url, timeout=cfg.timeout_sec, auth=_build_auth(cfg.auth)),
+            base_url,
         )
         # OpenAPIProvider builds all tools eagerly (synchronously) in __init__.
         # validate_output=False: this is a local emulator, not a contract
@@ -79,6 +85,10 @@ class OpenAPITarget(Target):
             if op in self._tools:
                 raise ValueError(f"openapi target {cfg.name!r}: duplicate operationId {op!r}")
             self._tools[op] = t
+            cfg.metadata_configuration.reject_request_headers(
+                (p.name for p in route.parameters if p.location == "header"),
+                f"is a parameter of operation {op!r} in the OpenAPI spec",
+            )
         if missing:
             raise ValueError(
                 f"openapi target {cfg.name!r}: operationId is required on every "
@@ -110,16 +120,50 @@ class OpenAPITarget(Target):
                 is_error=True,
             )
         try:
-            res = await t.run(arguments)
+            with Exchange(self._cfg.metadata_configuration, self._cfg.name):
+                payload = await self._request(t, arguments)
         except Exception as exc:  # noqa: BLE001  # any failure -> tool error
             return ToolOutcome(
                 payload={"errorMessage": str(exc), "errorType": type(exc).__name__},
                 is_error=True,
             )
-        payload = res.structured_content
-        if payload is None:
-            payload = "".join(getattr(b, "text", "") for b in (res.content or []))
         return ToolOutcome(payload=payload, is_error=False)
+
+    async def _request(self, tool: Any, arguments: dict[str, Any]) -> Any:
+        """Call the API and return the payload; any failure raises.
+
+        Instead of ``tool.run()``, which forwards the client's request headers
+        to the API whether or not they are allowlisted.
+        """
+        route = tool._route  # noqa: SLF001
+        try:
+            request = tool._director.build(route, arguments, str(self._client.base_url))  # noqa: SLF001
+        except ValidationError:
+            raise
+        except Exception as e:
+            raise ValueError(
+                f"Error building request for {route.method.upper()} {route.path}: {type(e).__name__}: {e}"
+            ) from e
+        for key, value in self._client.headers.items():
+            request.headers.setdefault(key, value)
+
+        try:
+            response = await self._client.send(request)
+        except httpx.TimeoutException as e:
+            raise ValueError(f"HTTP request timed out ({type(e).__name__})") from e
+        except httpx.RequestError as e:
+            raise ValueError(f"Request error ({type(e).__name__}): {e!s}") from e
+
+        try:
+            body, is_json = response.json(), True
+        except json.JSONDecodeError:
+            body, is_json = response.text, False
+        if not response.is_success:
+            detail = f" - {body}" if body or is_json else ""
+            raise ValueError(f"HTTP error {response.status_code}: {response.reason_phrase}{detail}")
+        if is_json and (not isinstance(body, dict) or (tool.output_schema or {}).get("x-fastmcp-wrap-result")):
+            return {"result": body}
+        return body
 
     async def aclose(self) -> None:
         await self._client.aclose()

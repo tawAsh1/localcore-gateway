@@ -17,6 +17,9 @@ AgentCore Gateway invokes the Lambda with:
   - `bedrockAgentCoreMessageVersion` (`"1.0"`),
     `bedrockAgentCoreAwsRequestId`, `bedrockAgentCoreMcpMessageId`,
     `bedrockAgentCoreGatewayId`, `bedrockAgentCoreTargetId`
+  - `bedrockAgentCorePropagatedHeaders` and
+    `bedrockAgentCorePropagatedQueryParameters` — see
+    [below](#propagated-headers-and-query-parameters)
 
 The handler's **return value** becomes the MCP tool result. A raised exception
 becomes a Lambda error envelope and surfaces to the MCP client as a tool error.
@@ -38,6 +41,32 @@ def handler(event, context):
 
 This is exactly the handler pattern AWS documents, so code written for the
 real gateway runs unchanged here (and vice versa).
+
+## Propagated headers and query parameters
+
+Headers and query parameters of the client's request that the target
+allowlists in
+[`metadata_configuration`](configuration.md#metadata_configuration-metadataconfiguration)
+arrive in the client context, with every backend. Each field is present only
+if at least one allowlisted name was on the request, so read it with `.get()`:
+
+```python
+def handler(event, context):
+    custom = context.client_context.custom
+    tenant = custom.get("bedrockAgentCorePropagatedHeaders", {}).get("x-tenant-id")
+    version = custom.get("bedrockAgentCorePropagatedQueryParameters", {}).get("version")
+```
+
+Strongly typed runtimes such as Java cannot read nested objects there. Set
+`propagated_headers_encoding: JSON_STRING` in the `lambda` block and each field
+is a string holding the JSON object (`json.loads()` it in Python).
+
+The AWS docs leave two details open; here, header names are spelled as in the
+allowlist, and the values of a repeated query parameter are joined with commas.
+
+Outside HTTP (`lcgw invoke`) there is no request, so the fields are absent.
+The gateway keeps the values out of its own logs and history, but whatever the
+handler prints or returns is recorded as usual.
 
 ## One Lambda, many tools
 
