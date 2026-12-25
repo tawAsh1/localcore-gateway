@@ -26,7 +26,7 @@ classifiers = [
 dependencies = [
     # MCP server + gateway aggregation surface (do NOT hand-roll JSON-RPC).
     # Pinned: FastMCP 3.x API moves fast.
-    "fastmcp>=3.2,<3.3",
+    "fastmcp>=3.4.10,<3.5",
     "uvicorn[standard]>=0.30",
     "pyyaml>=6.0",
     "pydantic>=2.7",
@@ -61,8 +61,8 @@ packages = ["src/localcore_gateway"]
 # Supply-chain: ignore releases newer than this date when resolving, so a
 # freshly-published (possibly compromised) version gets a quarantine window.
 # Fixed date (uv does not roll automatically); bump it forward periodically.
-# Set ~7 days back from 2026-07-05.
-exclude-newer = "2026-06-28T00:00:00Z"
+# Set ~7 days back from 2026-12-25.
+exclude-newer = "2026-12-18T00:00:00Z"
 
 [tool.ruff]
 line-length = 120
