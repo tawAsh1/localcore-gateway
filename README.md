@@ -61,6 +61,9 @@ is for the *Runtime*, not the Gateway). This fills that gap.
   (AgentCore's `metadataConfiguration`) of client request headers and query
   parameters to send on to the target, and of response headers to return.
   Nothing is forwarded by default.
+- **Protocol versions and paging** — `server.supported_versions` (AgentCore's
+  `supportedVersions`) limits the MCP versions clients may use, and `tools/list`
+  comes in pages of 30, as on AWS.
 - **Error detail** — `server.exception_level` (AgentCore's `exceptionLevel`):
   full errors plus `_meta.debug`, or the generic message AWS sends when
   debugging is off. Unlike AWS's API, the default is `DEBUG`.

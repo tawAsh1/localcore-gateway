@@ -6,11 +6,12 @@ import json
 import os
 import re
 from collections.abc import Iterable
+from datetime import date
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import yaml
-from pydantic import AfterValidator, BaseModel, Field, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, BeforeValidator, Field, field_validator, model_validator
 from pydantic.json_schema import SkipJsonSchema
 
 # `${NAME}` (expanded from the environment) or `$${NAME}` (escape: literal
@@ -606,6 +607,22 @@ TargetConfig = Annotated[
 ]
 
 
+def _protocol_version(value: Any) -> Any:
+    if type(value) is date:  # what YAML makes of an unquoted 2025-06-18
+        value = value.isoformat()
+    if value == "2026-07-28":
+        raise ValueError(
+            "AgentCore supports MCP 2026-07-28, but this gateway does not yet: its MCP SDK ends at 2025-11-25"
+        )
+    return value
+
+
+ProtocolVersion = Annotated[
+    Literal["2025-03-26", "2025-06-18", "2025-11-25"],
+    BeforeValidator(_protocol_version),
+]
+
+
 class ServerConfig(BaseModel):
     name: str = "localcore-gateway"
     host: str = "127.0.0.1"
@@ -634,6 +651,23 @@ class ServerConfig(BaseModel):
         description="Detail of the errors clients get (AgentCore `exceptionLevel`). DEBUG (default) = the full "
         "error, also in `_meta.debug`; NONE = AWS's API default (field omitted): a generic message, with the "
         "detail only in the gateway's log and invocation history.",
+    )
+    supported_versions: list[ProtocolVersion] | None = Field(
+        default=None,
+        min_length=1,
+        description="MCP protocol versions clients may use (AgentCore "
+        "`protocolConfiguration.mcp.supportedVersions`). Unset (default) = every version the MCP SDK knows, "
+        "unlike AWS, whose default is 2025-03-26 only.",
+    )
+    instructions: str | None = Field(
+        default=None,
+        description="Instructions clients get on `initialize` (AgentCore `protocolConfiguration.mcp.instructions`).",
+    )
+    tools_page_size: int = Field(
+        default=30,
+        ge=0,
+        description="Tools per `tools/list` page. 30 (default) = what AWS was measured to use; 0 = all tools at "
+        "once (AgentCore `protocolConfiguration.mcp.disableMcpListToolsPagination`).",
     )
 
 

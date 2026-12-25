@@ -48,6 +48,8 @@ return value  →  MCP tool result   (errors → MCP isError;
 | Lambda return → tool result: compact JSON text, or the MCP result the function returned | `lambda_target.lambda_outcome`, `GatewayTool.run` |
 | Malformed `tools/call` → HTTP 400; unknown names → JSON-RPC error `-32602` | `wire.RequestCheckMiddleware`; `gateway.GatewayServer` |
 | `outputSchema` in `tools/list` for MCP-server targets only | `Target.shows_output_schema` |
+| `tools/list` in pages of 30, ordered by name; `disableMcpListToolsPagination` | `gateway.GatewayServer`; `server.tools_page_size` (`0` = no paging) |
+| `supportedVersions`: version negotiation, HTTP 400 for other versions | `wire.RequestCheckMiddleware`; `server.supported_versions`. Unset = all the SDK knows, unlike AWS |
 | `toolSchema.inlinePayload` | each `ToolSpec.input_schema` in config |
 | `exceptionLevel`: detailed errors plus `_meta.debug` with `DEBUG`, else a generic message | `server.exception_level`, applied in `GatewayTool` / `GatewayPrompt` / `GatewayResource`, after history and log got the detail. Default `DEBUG`, unlike AWS's API; see [configuration.md](configuration.md#exception_level--error-detail-for-clients-exceptionlevel) |
 | Outbound IAM auth (`iamCredentialProvider`: `service`, `region`) for OpenAPI and MCP targets | `auth.type: sigv4`; signs with the local AWS credential chain or `auth.profile` instead of the gateway's service role |
@@ -65,9 +67,9 @@ Forward note: the MCP spec's
 (final July 28, 2026) removes `Mcp-Session-Id`, the initialize handshake,
 and protocol-level sessions (stateless redesign; server-initiated
 interactivity becomes an InputRequiredResult/requestState retry pattern).
-The real gateway currently supports protocol versions 2025-03-26 /
-2025-06-18 / 2025-11-25 (sessions), which our sessions/SSE mode mirrors;
-this area will be reworked when AWS adopts the stateless spec.
+The real gateway accepts that version if it is configured. The MCP SDK we
+build on ends at 2025-11-25, so `server.supported_versions` rejects it until
+the SDK supports it.
 
 The admin surface (`POST /-/sync`, `GET /-/invocations` — invocation history
 for `lcgw tail`) lives outside the MCP path on the same app. It is local-only
@@ -109,7 +111,7 @@ describes the behavior; this is how it is built.
 |---|---|
 | `localcore_gateway.config` | YAML → validated pydantic models (`GatewayConfig`, …) |
 | `localcore_gateway.gateway` | builds the FastMCP server, `GatewayTool`, target aggregation |
-| `localcore_gateway.wire` | refuses malformed MCP POSTs with HTTP 400 before the MCP SDK sees them |
+| `localcore_gateway.wire` | refuses malformed MCP requests and unsupported protocol versions with HTTP 400 before the MCP SDK sees them |
 | `localcore_gateway.validation` | argument validation with AWS's error texts |
 | `localcore_gateway.accept` | serves MCP POSTs whatever their `Accept` header (SSE, or buffered JSON) |
 | `localcore_gateway.request_context` | the client's HTTP request as targets see it, and the headers going back |

@@ -32,7 +32,7 @@ from fastmcp.prompts import Message, Prompt, PromptArgument, PromptResult
 from fastmcp.resources import Resource, ResourceContent, ResourceResult, ResourceTemplate
 from fastmcp.tools import Tool, ToolResult
 from mcp.shared.exceptions import McpError, UrlElicitationRequiredError
-from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, ErrorData
+from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, ErrorData, ListToolsRequest, ListToolsResult
 from mcp.types import Tool as MCPTool
 from pydantic import AnyUrl
 from pydantic.json_schema import SkipJsonSchema
@@ -54,6 +54,11 @@ ExceptionLevel = Literal["DEBUG", "NONE"]
 
 # What AWS's clients get instead of the details unless `exceptionLevel` is DEBUG.
 _GENERIC_ERROR = "An internal error occurred. Please retry later."
+
+_BAD_CURSOR = (
+    "Invalid parameters: The nextToken value that you provided is invalid or has expired. "
+    "Get a new nextToken value and retry your request with it."
+)
 
 
 def _to_json(payload: Any) -> str:
@@ -120,8 +125,40 @@ def _unknown_name(name: str) -> ErrorData:
     return ErrorData(code=INVALID_PARAMS, message=f"Unknown tool: {name}")
 
 
+def _cursor(last_tool: str) -> str:
+    """Opaque to clients. A name, unlike an offset, stays right when a sync changes the catalog."""
+    return base64.urlsafe_b64encode(json.dumps({"after": last_tool}).encode()).decode()
+
+
+def _cursor_tool(cursor: str) -> str:
+    try:
+        after = json.loads(base64.b64decode(cursor, altchars=b"-_", validate=True))["after"]
+        if isinstance(after, str):
+            return after
+    except (ValueError, KeyError, TypeError):
+        pass
+    raise McpError(ErrorData(code=INVALID_PARAMS, message=_BAD_CURSOR))
+
+
 class GatewayServer(FastMCP):
-    """FastMCP with AgentCore's answers to requests that no target handles."""
+    """FastMCP with AgentCore's tool paging and its answers to requests that no target handles."""
+
+    def __init__(self, *args: Any, tools_page_size: int, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._tools_page_size = tools_page_size  # 0: no paging
+
+    # Not fastmcp's list_page_size: that one also pages prompts and resources.
+    async def _list_tools_mcp(self, request: ListToolsRequest) -> ListToolsResult:
+        result = await super()._list_tools_mcp(request)
+        tools = sorted(result.tools, key=lambda t: t.name)
+        if request is None:  # the MCP SDK filling its tool cache: it needs them all
+            return ListToolsResult(tools=tools)
+        cursor = request.params.cursor if request.params else None
+        if cursor is not None:
+            after = _cursor_tool(cursor)
+            tools = [t for t in tools if t.name > after]
+        page = tools[: self._tools_page_size or None]
+        return ListToolsResult(tools=page, nextCursor=_cursor(page[-1].name) if len(page) < len(tools) else None)
 
     async def _call_tool_mcp(self, key: str, arguments: dict[str, Any]) -> Any:
         try:
@@ -460,7 +497,11 @@ def build_gateway(cfg: GatewayConfig, history: InvocationLog | None = None) -> t
     """
     # No inbound auth: this is a local dev tool. Front it externally if you
     # ever expose it (see SECURITY.md).
-    mcp = GatewayServer(name=cfg.server.name)
+    mcp = GatewayServer(
+        name=cfg.server.name,
+        instructions=cfg.server.instructions,
+        tools_page_size=cfg.server.tools_page_size,
+    )
     targets = build_targets(cfg)
     level = cfg.server.exception_level
     if history is None:

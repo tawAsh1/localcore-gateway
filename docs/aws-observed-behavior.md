@@ -104,6 +104,35 @@ An unknown tool, prompt or resource is HTTP 200 with JSON-RPC error `-32602`,
 `Unknown tool: X`, at every exception level. AWS says "tool" for all three.
 **Here:** the same.
 
+## Protocol versions
+
+- `supportedVersions` accepts 2025-03-26, 2025-06-18, 2025-11-25 and 2026-07-28.
+  A gateway created without it supports 2025-03-26 only.
+- `initialize` returns the requested version if it is supported, otherwise the
+  newest supported one. With all four enabled, a request for 2024-11-05 got
+  2025-11-25, not 2026-07-28.
+- Any other request without an `MCP-Protocol-Version` header counts as
+  2025-03-26. An unsupported version is refused with HTTP 400 and the JSON-RPC
+  error
+
+  ```json
+  {"code": -32600, "message": "Unsupported protocol version: X", "data": {"requested": "X", "supported": ["..."]}}
+  ```
+
+**Here:** the same if `server.supported_versions` is set, except that 2026-07-28
+is a config error, because the MCP SDK does not support it. Unset, every version
+the SDK knows is accepted, 2024-11-05 included. We apply the check to GET and
+DELETE requests too, which was not measured.
+
+## Tool list paging
+
+`tools/list` returns 30 tools per page, ordered by full tool name, with an opaque
+`nextCursor`. An invalid cursor is HTTP 200 with JSON-RPC error `-32602`:
+`Invalid parameters: The nextToken value that you provided is invalid or has expired. Get a new nextToken value and retry your request with it.`
+
+**Here:** the same, adjustable with `server.tools_page_size`. Our cursors do not
+expire. Prompt and resource lists were not measured and are not paged.
+
 ## Header and query parameter propagation
 
 - Header names match case-insensitively and reach a Lambda in the client's own

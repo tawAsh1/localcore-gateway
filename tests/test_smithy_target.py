@@ -443,12 +443,19 @@ async def test_sigv4_signs_for_the_configured_service(spy, monkeypatch):
 
 
 def test_preflight_smithy_is_deployable_and_size_checked():
+    server = {"supported_versions": ["2025-11-25"]}
     cfg = GatewayConfig.model_validate(
-        {"targets": [{"type": "smithy", "name": "weather", "model": WEATHER_MODEL, "base_url": "http://h"}]}
+        {
+            "server": server,
+            "targets": [{"type": "smithy", "name": "weather", "model": WEATHER_MODEL, "base_url": "http://h"}],
+        }
     )
     assert preflight(cfg) == []  # deployable: no NOTICE, nothing else to flag
     cfg = GatewayConfig.model_validate(
-        {"targets": [{"type": "smithy", "name": "weather", "model": _oversized_model(), "base_url": "http://h"}]}
+        {
+            "server": server,
+            "targets": [{"type": "smithy", "name": "weather", "model": _oversized_model(), "base_url": "http://h"}],
+        }
     )
     findings = preflight(cfg)
     assert [f.severity for f in findings] == ["ERROR"]

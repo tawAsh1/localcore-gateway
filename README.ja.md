@@ -39,6 +39,7 @@ AgentCore Gateway には公式のローカルエミュレータがありませ�
   Streamable HTTP が AgentCore に忠実なモードで、ローカル専用の便宜機能として stdio の `command` モードもあります(AWS 側に対応物なし)。
 - **ヘッダーとクエリパラメーターの伝播**:ターゲットへ渡すクライアントのリクエストヘッダーとクエリパラメーター、クライアントへ返すレスポンスヘッダーを、ターゲットごとの許可リストで指定します(AgentCore の `metadataConfiguration` に相当)。
   デフォルトでは何も転送しません。
+- **プロトコルバージョンとページング**:`server.supported_versions`(AgentCore の `supportedVersions` に相当)で、クライアントが使える MCP のバージョンを制限できます。`tools/list` は AWS と同じく 30 件ごとに分割して返します。
 - **エラーの詳細度**:`server.exception_level`(AgentCore の `exceptionLevel` に相当)で、詳細なエラーと `_meta.debug` を返すか、デバッグ無効時の AWS と同じ汎用メッセージを返すかを選べます。
   AWS の API と違い、デフォルトは `DEBUG` です。
 - **ターゲット再同期**:`lcgw sync` は `SynchronizeGatewayTargets` の対応物で、稼働中のゲートウェイ上で MCP ターゲットが上流のカタログを再発見します。
