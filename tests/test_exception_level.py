@@ -55,7 +55,7 @@ def _history(gw) -> list[dict[str, Any]]:
 
 
 async def _boom(_request) -> JSONResponse:
-    return JSONResponse({"reason": "secret-detail"}, status_code=500)
+    return JSONResponse({"message": "secret-detail"}, status_code=500)
 
 
 @contextlib.contextmanager
@@ -116,7 +116,7 @@ def test_gateway_failure(kind, level, tmp_path, caplog):
     else:
         [block] = result["content"]
         assert detail in block["text"]
-        meta = {} if kind == "openapi" else {"_meta": {"debug": block}}  # its server errors come without
+        meta = {} if kind in ("openapi", "smithy") else {"_meta": {"debug": block}}  # its server errors come without
         assert result == {"content": [block], **meta, "isError": True}
     # The developer's side keeps the detail at both levels.
     assert record["is_error"]

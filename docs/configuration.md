@@ -133,7 +133,8 @@ without debugging.
 
 - `DEBUG` — a failed tool call returns the full error (for a Lambda, the
   envelope with its stack trace) as text, and again in `_meta.debug` (not for
-  HTTP 5xx answers to OpenAPI targets, as on AWS).
+  HTTP 5xx answers to OpenAPI targets and error answers to Smithy targets, as
+  on AWS).
 - `NONE` — it returns `isError: true` with exactly
   `An internal error occurred. Please retry later.` The detail goes to the
   gateway's log and the invocation history (`lcgw tail`) only.
@@ -539,18 +540,21 @@ accepted, while AWS restricts custom models to AWS services and ships
 | `auth` | object | `{type: none}` | outbound auth (below) |
 | `metadata_configuration` | object | – | headers and query parameters to propagate ([below](#metadata_configuration-metadataconfiguration)) |
 
-**Schema conversion:** structures (member `smithy.api#documentation` /
-`#required` / `#default` respected), primitives, lists, maps, enums
-(`enumValue`s), timestamps (`string`/`date-time` — a simplification of
-restJson1's epoch-seconds body default), blobs (`string`, base64).
-Recursive shape references collapse to a bare `{}` schema. Unions and
-streaming members are rejected per operation at build time — loudly, not
-skipped.
+**Schema conversion**, as [measured on AWS](aws-observed-behavior.md#smithy-targets):
+structures (member `smithy.api#documentation` / `#required` respected),
+primitives, lists, maps, enums (`enumValue`s), timestamps (`string`/`date-time`,
+sent as given), blobs (`string`, sent as given). Unions, documents and recursive
+references become a bare `{}`. The members of an `httpPayload` structure are
+arguments of their own, and `httpQueryParams` members are left out. Streaming
+members are rejected per operation at build time — loudly, not skipped.
 
 **Invocation (restJson1 bindings):** `httpLabel` members interpolate the URI
 path, `httpQuery`/`httpQueryParams` become query params, `httpHeader` / `httpPrefixHeaders`
 headers, `httpPayload` the raw body, and every unbound member goes into the
-JSON request body (`jsonName` respected, both ways). Non-2xx responses map to the standard error envelope.
+JSON request body under its `jsonName`. AWS's own requests break these rules in
+places; `lcgw preflight` names the operations that may therefore work here and
+fail there. Response keys are returned as received, and error responses become
+`DependencyFailedException - {...}`.
 Static for `lcgw sync` purposes (the model is config; restart to re-read).
 
 ### `auth` (`SmithyAuthConfig`)

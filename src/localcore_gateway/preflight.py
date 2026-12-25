@@ -41,8 +41,9 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from localcore_gateway.config import GatewayConfig, OpenAPITargetConfig, ToolSpec
+from localcore_gateway.config import GatewayConfig, OpenAPITargetConfig, SmithyTargetConfig, ToolSpec
 from localcore_gateway.targets.openapi_target import HTTP_METHODS, SUBSCHEMA_LISTS, SUBSCHEMA_MAPS, SUBSCHEMAS
+from localcore_gateway.targets.smithy_target import differing_operations, namespace
 
 # --- CreateGateway / CreateGatewayTarget name patterns (hard validation) ---
 _GATEWAY_NAME_RE = re.compile(r"([0-9a-zA-Z][-]?){1,48}")
@@ -437,6 +438,29 @@ def _openapi_findings(cfg: GatewayConfig, tc: OpenAPITargetConfig, loc: str) -> 
         )
 
 
+def _smithy_findings(cfg: GatewayConfig, tc: SmithyTargetConfig, loc: str) -> Iterator[Finding]:
+    model = cfg.smithy_model(tc)
+    try:
+        prefix, differing = namespace(model), differing_operations(tc.name, model)
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        yield Finding("ERROR", f"{loc}.model", f"cannot read the Smithy model: {exc}")
+        return
+    if not prefix.startswith("com.amazonaws."):
+        yield Finding(
+            "ERROR",
+            f"{loc}.model",
+            f"service namespace {prefix!r}: CreateGatewayTarget only takes models of AWS services "
+            "(namespace com.amazonaws.*)",
+        )
+    if differing:
+        yield Finding(
+            "WARN",
+            f"{loc}.model",
+            "AWS was measured to ignore jsonName, httpQuery names, httpPrefixHeaders and httpQueryParams, which "
+            f"requests here follow: these operations may work here and fail on AWS -- {_listed(differing)}",
+        )
+
+
 def _interceptor_findings(cfg: GatewayConfig) -> Iterator[Finding]:
     """The rest of what AWS rejects (number, points, HTTP-only settings) fails when the config is loaded."""
     for i, interceptor in enumerate(cfg.interceptor_configurations):
@@ -577,6 +601,8 @@ def preflight(cfg: GatewayConfig) -> list[Finding]:
                         f"Smithy model is {model_size} bytes, over the {_MAX_SMITHY_MODEL_BYTES}-byte (10 MB) limit",
                     )
                 )
+
+            findings.extend(_smithy_findings(cfg, tc, loc))
 
         tools = _declared_tools(cfg, tc)
         if not tools:

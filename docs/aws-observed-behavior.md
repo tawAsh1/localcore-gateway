@@ -136,6 +136,69 @@ argument too; any body that is not an object with properties is the argument
 `body`; objects in a query follow `style` and `explode`; a `default` counts for
 query parameters only.
 
+## Smithy targets
+
+Measured with a small hand-written restJson1 model in the Lambda service's
+namespace, its calls pointed at our own endpoint.
+
+Tool list:
+
+- No `outputSchema`. The description is the operation's documentation with its
+  HTML, and absent if there is none.
+- Enum values are in the schema; `smithy.api#default`, `length`, `pattern` and the
+  encoding of blobs are not (a blob is a plain string, passed on unchecked).
+- Timestamps are strings with `format: date-time`, sent as given, in bodies too.
+  Epoch numbers are refused.
+- Document, union and recursive members are `{}` and sent as given.
+- The members of an `httpPayload` structure are the tool's arguments. The name of
+  the payload member itself is ignored: `{}` was sent. (A call with the flattened
+  arguments was not made.) `httpQueryParams` members are missing.
+- Every tool also has the parameters of the endpoint rule set, `Region` and
+  `Endpoint`, as optional arguments. `Endpoint` redirects the call.
+
+Requests, which break the protocol in several places:
+
+- `jsonName` is ignored: member names are sent, and response keys are returned as
+  received.
+- On GET, every argument is also a query parameter under its **member** name,
+  labels and headers included. `httpQuery` names are not used:
+  `Tags=a&Tags=b%20c` instead of `tags=...`. Literal query parameters are kept.
+- `httpPrefixHeaders` are not sent as headers but as `Pre={k=v}` in the query.
+- Lists in headers are joined as `p,q,r`, without quoting.
+- In labels a space becomes `+` and `/` becomes `%2F`; greedy labels keep their
+  slashes. A space in a greedy label fails with
+  `Invalid URL provided, please update the target and try again`.
+- Unknown arguments are dropped.
+
+Results and errors:
+
+- Text becomes `{"content":"hello"}`, as for OpenAPI targets.
+- 3xx, 4xx and 5xx become, without `_meta.debug`,
+  `DependencyFailedException - {"errorType":"UnknownError","errorMessage":"why","statusCode":400,"service":"lambda","operation":"Fail"}`.
+  The message is the `message` of a JSON body. Another body is both `errorType`
+  and `errorMessage`. An empty one gives `Unknown error`.
+
+Creating the target: awsJson1_0 and a namespace that is not AWS's were refused
+(`Failed to parse the provided Smithy model`). So was a rule set whose
+`{Region}` URL had no `isSet` condition on `Region`. A model without a rule set
+was accepted.
+
+**Here:** schemas, results and errors are the same. Differences:
+
+- **Requests follow restJson1**, so that calls work. `lcgw preflight` warns about
+  operations that use `jsonName`, `httpQuery` names other than the member's,
+  `httpPrefixHeaders` or `httpQueryParams`, since AWS sends other requests for
+  them. The extra query parameters on GET and the encoding of labels and lists
+  in headers differ too, without a warning.
+- An `httpQueryParams` argument is understood although it is not advertised.
+- `Region` and `Endpoint` are not implemented: a model could send signed requests
+  anywhere.
+- Any namespace works locally; `lcgw preflight` reports it.
+
+Our guesses: `errorType` ignores `x-amzn-errortype` and `__type` (it is not known
+whether AWS does); `Message` counts as `message`; `service` is the signing name,
+or else the endpoint prefix; errors are hidden with the exception level off.
+
 ## MCP-server targets
 
 Results and errors:
