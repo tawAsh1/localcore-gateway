@@ -30,7 +30,7 @@ LambdaTarget
 LambdaInvoker  ──┬── native  (subprocess worker per target, no Docker)
                  └── sam     (sam local start-lambda → real Lambda runtime)
    ▼
-return value  →  MCP tool result   (errors → MCP isError / ToolError;
+return value  →  MCP tool result   (errors → MCP isError;
                                     MCP targets → upstream result verbatim)
 ```
 
@@ -46,6 +46,7 @@ return value  →  MCP tool result   (errors → MCP isError / ToolError;
 | `context.client_context.custom['bedrockAgentCoreToolName']` | injected by `LambdaTarget` (plus `bedrockAgentCoreGatewayId`, `bedrockAgentCoreTargetId`, …) |
 | Lambda return → tool result | `gateway._to_tool_result` (dict → structured content) |
 | `toolSchema.inlinePayload` | each `ToolSpec.input_schema` in config |
+| `exceptionLevel`: detailed errors plus `_meta.debug` with `DEBUG`, else a generic message | `server.exception_level`, applied in `GatewayTool` / `GatewayPrompt` / `GatewayResource`, after history and log got the detail. Default `DEBUG`, unlike AWS's API; see [configuration.md](configuration.md#exception_level--error-detail-for-clients-exceptionlevel) |
 | Inbound authorizer (OAuth/JWT \| IAM) | **not implemented** — no inbound auth (local dev tool) |
 | `x_amz_bedrock_agentcore_search` | **not implemented** (intentionally omitted) |
 | `SynchronizeGatewayTargets` (`PUT /gateways/{id}/synchronize`, 202 + async) | `POST /-/sync` / `lcgw sync` — **synchronous**, returns the per-target diff directly |

@@ -18,20 +18,21 @@ AgentCore-compat layer is just:
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any, Literal
 
 import jsonschema
 from fastmcp import FastMCP
-from fastmcp.exceptions import FastMCPError, ToolError
+from fastmcp.exceptions import FastMCPError
 from fastmcp.prompts import Message, Prompt, PromptArgument, PromptResult
 from fastmcp.resources import Resource, ResourceContent, ResourceResult, ResourceTemplate
 from fastmcp.tools import Tool, ToolResult
-from mcp.shared.exceptions import UrlElicitationRequiredError
-from mcp.types import ElicitRequestURLParams
+from mcp.shared.exceptions import McpError, UrlElicitationRequiredError
+from mcp.types import CONNECTION_CLOSED, INTERNAL_ERROR, ElicitRequestURLParams, ErrorData
 from mcp.types import Tool as MCPTool
 from pydantic.json_schema import SkipJsonSchema
 from referencing.exceptions import Unresolvable
@@ -46,6 +47,10 @@ log = logging.getLogger("lcgw")
 __all__ = ["NAME_SEP", "build_gateway", "build_targets", "full_name", "sync_targets"]
 
 ContractChecks = Literal["off", "warn", "error"]
+ExceptionLevel = Literal["DEBUG", "NONE"]
+
+# What AWS's clients get instead of the details unless `exceptionLevel` is DEBUG.
+_GENERIC_ERROR = "An internal error occurred. Please retry later."
 
 
 def _to_tool_result(payload: Any, meta: dict[str, Any] | None = None) -> ToolResult:
@@ -60,6 +65,38 @@ def _to_tool_result(payload: Any, meta: dict[str, Any] | None = None) -> ToolRes
     if isinstance(payload, (list, int, float, bool)) or payload is None:
         return ToolResult(content=json.dumps(payload, default=str), meta=meta)
     return ToolResult(content=str(payload), meta=meta)
+
+
+def _error_text(payload: Any) -> str:
+    return payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False, default=str)
+
+
+def _to_error_result(text: str, level: str) -> ToolResult:
+    """A failure the gateway reports itself, in AWS's form for the exception level."""
+    if level == "NONE":
+        return ToolResult(content=_GENERIC_ERROR, is_error=True)
+    return ToolResult(content=text, meta={"debug": {"type": "text", "text": text}}, is_error=True)
+
+
+# McpErrors the MCP SDK's client makes up itself: request timeout, dropped
+# connection, HTTP 404 ("Session terminated"; the positive number is the SDK's).
+_CLIENT_SIDE_ERRORS = frozenset({408, CONNECTION_CLOSED, 32600})
+
+
+@contextlib.contextmanager
+def _exception_level(what: str, level: str) -> Iterator[None]:
+    """Apply the exception level to a failing prompts/get or resources/read.
+
+    These have no ``isError``: a JSON-RPC error is the only way an upstream
+    can say "no such document", so its own ones pass, like a tool's isError.
+    """
+    try:
+        yield
+    except Exception as exc:
+        if level != "NONE" or (isinstance(exc, McpError) and exc.error.code not in _CLIENT_SIDE_ERRORS):
+            raise
+        log.warning("%s failed: %s: %s", what, type(exc).__name__, exc)
+        raise McpError(ErrorData(code=INTERNAL_ERROR, message=_GENERIC_ERROR)) from exc
 
 
 def _violation(instance: Any, schema: dict[str, Any], what: str) -> str | None:
@@ -98,6 +135,7 @@ class GatewayTool(Tool):
     dispatch: SkipJsonSchema[Callable[[dict[str, Any]], Any]]
     history: SkipJsonSchema[Any]  # InvocationLog (Any: pydantic can't schema it)
     contract_checks: SkipJsonSchema[str] = "off"  # server.contract_checks
+    exception_level: SkipJsonSchema[str]  # server.exception_level
     # The upstream tool's `_meta`. Deliberately not Tool.meta: fastmcp acts on
     # keys in there (`fastmcp`, `ui`), and this is another server's data.
     upstream_meta: SkipJsonSchema[dict[str, Any] | None] = None
@@ -123,7 +161,13 @@ class GatewayTool(Tool):
         if violation is not None and checks == "error":
             outcome = ToolOutcome(payload=_contract_error(violation), is_error=True)
         else:
-            outcome = await self.dispatch(arguments)
+            try:
+                outcome = await self.dispatch(arguments)
+            except Exception as exc:  # targets return their failures: this is a bug in one
+                log.exception("%s: unexpected exception", self.name)
+                outcome = ToolOutcome(
+                    payload={"errorMessage": str(exc), "errorType": type(exc).__name__}, is_error=True
+                )
             if checks != "off" and violation is None and not outcome.is_error and self.output_schema is not None:
                 violation = _violation(outcome.payload, self.output_schema, "result")
                 if violation is not None and checks == "error":
@@ -150,11 +194,9 @@ class GatewayTool(Tool):
         if outcome.url_elicitation is not None:
             raise _UrlElicitationError(outcome.url_elicitation)
         if outcome.is_error and outcome.mcp_result is None:
-            raise ToolError(
-                json.dumps(outcome.payload, ensure_ascii=False, default=str)
-                if not isinstance(outcome.payload, str)
-                else outcome.payload
-            )
+            text = _error_text(outcome.payload)
+            log.warning("%s failed: %s", self.name, text)
+            return _to_error_result(text, self.exception_level)
         # The MCP SDK's wire layer independently hard-errors on
         # output-schema violations -- but only when the result flows as a
         # (content, structured) tuple; a full CallToolResult (meta set)
@@ -193,6 +235,7 @@ def _make_gateway_tool(
     td: ToolDef,
     history: InvocationLog,
     contract_checks: ContractChecks,
+    exception_level: ExceptionLevel,
 ) -> GatewayTool:
     kw: dict[str, Any] = {}
     if td.output_schema is not None:
@@ -204,6 +247,7 @@ def _make_gateway_tool(
         dispatch=_make_dispatch(target, td.name),
         history=history,
         contract_checks=contract_checks,
+        exception_level=exception_level,
         title=td.title,
         annotations=td.annotations,
         icons=td.icons,
@@ -216,13 +260,15 @@ class GatewayPrompt(Prompt):
     """A FastMCP prompt forwarding ``prompts/get`` live to the owning upstream."""
 
     dispatch: SkipJsonSchema[Callable[[dict[str, Any] | None], Any]]
+    exception_level: SkipJsonSchema[str]
 
     async def render(self, arguments: dict[str, Any] | None = None) -> PromptResult:
-        res = await self.dispatch(arguments)  # mcp.types.GetPromptResult
-        return PromptResult(
-            [Message(m.content, role=m.role) for m in res.messages],
-            description=res.description,
-        )
+        with _exception_level(f"prompt {self.name}", self.exception_level):
+            res = await self.dispatch(arguments)  # mcp.types.GetPromptResult
+            return PromptResult(
+                [Message(m.content, role=m.role) for m in res.messages],
+                description=res.description,
+            )
 
 
 def _to_resource_result(contents: Any) -> ResourceResult:
@@ -240,15 +286,18 @@ class GatewayResource(Resource):
     """A FastMCP resource forwarding ``resources/read`` live to the owning upstream."""
 
     dispatch: SkipJsonSchema[Callable[[str], Any]]
+    exception_level: SkipJsonSchema[str]
 
     async def read(self) -> ResourceResult:
-        return _to_resource_result(await self.dispatch(str(self.uri)))
+        with _exception_level(f"resource {self.uri}", self.exception_level):
+            return _to_resource_result(await self.dispatch(str(self.uri)))
 
 
 class GatewayResourceTemplate(ResourceTemplate):
     """A FastMCP resource template forwarding reads of concrete URIs upstream."""
 
     dispatch: SkipJsonSchema[Callable[[str], Any]]
+    exception_level: SkipJsonSchema[str]
 
     async def create_resource(self, uri: str, params: dict[str, Any]) -> Resource:  # noqa: ARG002  # the concrete URI is forwarded whole
         # The server hands us the already-concrete URI; the upstream matches
@@ -259,6 +308,7 @@ class GatewayResourceTemplate(ResourceTemplate):
             description=self.description,
             mime_type=self.mime_type,
             dispatch=self.dispatch,
+            exception_level=self.exception_level,
         )
 
 
@@ -276,16 +326,17 @@ def _make_resource_dispatch(target: Target):
     return dispatch
 
 
-def _make_gateway_prompt(target: Target, pd: PromptDef) -> GatewayPrompt:
+def _make_gateway_prompt(target: Target, pd: PromptDef, exception_level: ExceptionLevel) -> GatewayPrompt:
     return GatewayPrompt(
         name=full_name(target, pd.name),
         description=pd.description or None,
         arguments=[PromptArgument(**a) for a in pd.arguments],
         dispatch=_make_prompt_dispatch(target, pd.name),
+        exception_level=exception_level,
     )
 
 
-def _register_resource(mcp: FastMCP, target: Target, rd: ResourceDef) -> None:
+def _register_resource(mcp: FastMCP, target: Target, rd: ResourceDef, exception_level: ExceptionLevel) -> None:
     dispatch = _make_resource_dispatch(target)
     if rd.template:
         mcp.add_template(
@@ -296,6 +347,7 @@ def _register_resource(mcp: FastMCP, target: Target, rd: ResourceDef) -> None:
                 mime_type=rd.mime_type,
                 parameters={},  # remote templates carry no local schema (fastmcp precedent)
                 dispatch=dispatch,
+                exception_level=exception_level,
             )
         )
     else:
@@ -306,6 +358,7 @@ def _register_resource(mcp: FastMCP, target: Target, rd: ResourceDef) -> None:
                 description=rd.description or None,
                 mime_type=rd.mime_type,
                 dispatch=dispatch,
+                exception_level=exception_level,
             )
         )
 
@@ -384,6 +437,7 @@ def build_gateway(cfg: GatewayConfig, history: InvocationLog | None = None) -> t
     # ever expose it (see SECURITY.md).
     mcp = FastMCP(name=cfg.server.name)
     targets = build_targets(cfg)
+    level = cfg.server.exception_level
     if history is None:
         history = InvocationLog(cfg.server.history)
 
@@ -405,7 +459,7 @@ def build_gateway(cfg: GatewayConfig, history: InvocationLog | None = None) -> t
                     f"is already registered by target {owners[full]!r}"
                 )
             owners[full] = target.name
-            mcp.add_tool(_make_gateway_tool(target, td, history, cfg.server.contract_checks))
+            mcp.add_tool(_make_gateway_tool(target, td, history, cfg.server.contract_checks, level))
             tool_count += 1
         for pd in target.list_prompts():
             full = full_name(target, pd.name)
@@ -415,11 +469,11 @@ def build_gateway(cfg: GatewayConfig, history: InvocationLog | None = None) -> t
                     f"is already registered by target {prompt_owners[full]!r}"
                 )
             prompt_owners[full] = target.name
-            mcp.add_prompt(_make_gateway_prompt(target, pd))
+            mcp.add_prompt(_make_gateway_prompt(target, pd, level))
 
     resource_owners = _resource_owner_map(targets)
     for owner, rd in resource_owners.values():
-        _register_resource(mcp, owner, rd)
+        _register_resource(mcp, owner, rd, level)
 
     log.info(
         "gateway %r ready: %d tool(s), %d prompt(s), %d resource(s) across %d target(s)",
@@ -448,6 +502,7 @@ async def _resync_target(  # one reconciliation pass, three catalogs
     taken_prompts: dict[str, str],
     targets: list[Target],
     contract_checks: ContractChecks,
+    exception_level: ExceptionLevel,
 ) -> dict[str, Any] | None:
     """Run ``target.resync()`` and reconcile the live registry; None = static.
 
@@ -492,11 +547,11 @@ async def _resync_target(  # one reconciliation pass, three catalogs
     for n in removed + updated:
         mcp.local_provider.remove_tool(full_name(target, n))
     for n in updated + added:
-        mcp.add_tool(_make_gateway_tool(target, new[n], history, contract_checks))
+        mcp.add_tool(_make_gateway_tool(target, new[n], history, contract_checks, exception_level))
     for n in p_removed + p_updated:
         mcp.local_provider.remove_prompt(full_name(target, n))
     for n in p_updated + p_added:
-        mcp.add_prompt(_make_gateway_prompt(target, new_prompts[n]))
+        mcp.add_prompt(_make_gateway_prompt(target, new_prompts[n], exception_level))
 
     # Resources: registry-level reconciliation (ownership may flip).
     new_resources = _resource_owner_map(targets)
@@ -507,7 +562,7 @@ async def _resync_target(  # one reconciliation pass, three catalogs
     for uri in r_removed + r_updated:
         _unregister_resource(mcp, old_resources[uri][1])
     for uri in r_updated + r_added:
-        _register_resource(mcp, *new_resources[uri])
+        _register_resource(mcp, *new_resources[uri], exception_level)
 
     result: dict[str, Any] = {"added": added, "removed": removed, "updated": updated}
     if old_prompts or new_prompts:
@@ -523,6 +578,7 @@ async def sync_targets(
     history: InvocationLog,
     only: str | None = None,
     contract_checks: ContractChecks = "off",
+    exception_level: ExceptionLevel = "DEBUG",
 ) -> dict[str, Any]:
     """Local SynchronizeGatewayTargets analog (POST /-/sync, `lcgw sync`).
 
@@ -541,7 +597,9 @@ async def sync_targets(
         taken = {full_name(t, td.name): t.name for t in targets if t is not target for td in t.list_tools()}
         taken_prompts = {full_name(t, pd.name): t.name for t in targets if t is not target for pd in t.list_prompts()}
         try:
-            diff = await _resync_target(mcp, target, history, taken, taken_prompts, targets, contract_checks)
+            diff = await _resync_target(
+                mcp, target, history, taken, taken_prompts, targets, contract_checks, exception_level
+            )
         except Exception as exc:  # noqa: BLE001  # per-target error, keep going
             results[target.name] = {"error": str(exc)}
             continue

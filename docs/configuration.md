@@ -40,6 +40,7 @@ files it references (`spec_file`, `tool_schema_file`, `env_file`).
 | `stateless` | bool | `false` | serving mode (below). **Default changed in 0.x**: sessions + SSE |
 | `history` | int | `1000` | invocation-history ring buffer size (backs `lcgw tail` / `GET /-/invocations`) |
 | `contract_checks` | `off` \| `warn` \| `error` | `off` | validate tool arguments/results against the declared JSON Schemas (below) |
+| `exception_level` | `DEBUG` \| `NONE` | `DEBUG` | detail of the errors clients get, AgentCore's `exceptionLevel` (below). AWS's API default corresponds to `NONE` |
 
 ### `stateless` — serving mode
 
@@ -85,6 +86,40 @@ successful results against `outputSchema` (when declared) after:
 - `error` — the call returns the standard error envelope with
   `errorType: "ContractViolation"` instead of the result (argument
   violations short-circuit before the backend is invoked).
+
+### `exception_level` — error detail for clients (`exceptionLevel`)
+
+AWS returns detailed errors only from gateways created with `exceptionLevel:
+DEBUG`
+([debug messages](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-debug-messages.html)).
+Its API leaves that off unless you ask for it; **the default here is `DEBUG`**.
+Set `NONE` to see what your agent makes of the errors it gets from a gateway
+without debugging.
+
+- `DEBUG` — a failed tool call returns the full error (for a Lambda, the
+  envelope with its stack trace) as text, and again in `_meta.debug`.
+- `NONE` — it returns `isError: true` with exactly
+  `An internal error occurred. Please retry later.` The detail goes to the
+  gateway's log and the invocation history (`lcgw tail`) only.
+
+This covers every failure the gateway reports for a target, whatever its type:
+function errors, HTTP errors, unreachable or timed-out backends, a JSON-RPC
+error in answer to an MCP target's `tools/call`, and the canned errors of mock
+targets, which stand in for these. `lcgw invoke` always shows the detail.
+
+AWS does not document the following cases; these are our choices:
+
+| Case | `DEBUG` | `NONE` |
+|---|---|---|
+| `isError: true` result of an upstream MCP server (`mcp`, `aws-gateway`) | unchanged | unchanged: it is the tool's own answer |
+| URL elicitation (JSON-RPC error `-32042`) | forwarded | forwarded: the client has to act on it |
+| `ContractViolation` from `contract_checks: error` | detailed | generic message (AWS lists parameter validation errors among those it hides) |
+| `prompts/get`, `resources/read`: the upstream answers with a JSON-RPC error | unchanged | unchanged: they have no `isError`, so this is how the upstream says e.g. "not found" |
+| `prompts/get`, `resources/read`: any other failure (unreachable, timeout) | JSON-RPC error with the detail | JSON-RPC error `-32603` with the generic message |
+| Unknown tool, prompt or resource name | unchanged | unchanged: no target is involved |
+
+An upstream error with code `-32000` counts as "any other failure": the MCP
+SDK reports a dropped connection with the same code.
 
 The MCP endpoint is `http://{host}:{port}{path}`. The server also exposes a
 small local **admin surface** outside the MCP path — `POST /-/sync` (target
@@ -208,7 +243,8 @@ Both pass through as the upstream sent them:
   `lcgw invoke` and `lcgw tail` show a reduced view: the structured content,
   else the joined text.
 - Errors the gateway itself raises (upstream unreachable, timeout, contract
-  violation) are still a JSON `{"errorMessage", "errorType"}` text block.
+  violation) are still a JSON `{"errorMessage", "errorType"}` text block, or
+  the generic message with [`exception_level: NONE`](#exception_level--error-detail-for-clients-exceptionlevel).
 
 ### Prompts & resources passthrough
 
