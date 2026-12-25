@@ -71,6 +71,7 @@ def _spy(app: Any) -> Iterator[tuple[str, list[dict]]]:
             {
                 "http_method": scope["method"],
                 "url_path": scope["path"],
+                "raw_path": scope["raw_path"].decode(),
                 "raw_query": scope["query_string"].decode(),
                 "query": parse_qsl(scope["query_string"].decode()),
                 "headers": {k.decode(): v.decode() for k, v in scope["headers"]},
@@ -422,11 +423,11 @@ def test_the_clients_session_id_never_reaches_an_mcp_target():
     assert not any("mcp-session-id" in r["headers"] for r in seen)
 
 
-@pytest.mark.parametrize("kind", ["aws-gateway", "smithy"])
+@http_kinds
 def test_sigv4_covers_the_propagated_values(kind, monkeypatch):
     creds = Credentials("AKIDEXAMPLE", "SECRET", "TOKEN")
     monkeypatch.setattr("boto3.session.Session.get_credentials", lambda _self: creds)
-    service = {"service": "lambda"} if kind == "smithy" else {}
+    service = {} if kind == "aws-gateway" else {"service": "lambda"}
     auth = {"type": "sigv4", "region": "us-east-1", **service}
     metadata = ALLOW | {"allowed_request_headers": ["X-Tenant-Id", "x-amz-custom"]}
     tool, args = HTTP_KINDS[kind]

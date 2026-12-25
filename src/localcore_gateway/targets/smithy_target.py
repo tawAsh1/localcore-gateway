@@ -33,14 +33,11 @@ from urllib.parse import parse_qsl, quote
 
 import httpx
 
-from localcore_gateway.config import GatewayConfig, SmithyAuthConfig, SmithyTargetConfig
+from localcore_gateway.config import GatewayConfig, SmithyTargetConfig
 from localcore_gateway.propagation import Exchange, instrument
-
-# The `_SigV4Auth` engine is shared with aws-gateway targets; a Smithy target
-# signs for the actual AWS service (auth.service) instead of bedrock-agentcore.
-from localcore_gateway.targets.aws_gateway_target import _SigV4Auth
+from localcore_gateway.sigv4 import build_signer
 from localcore_gateway.targets.base import Target, ToolDef, ToolOutcome
-from localcore_gateway.targets.openapi_target import _ApiKeyAuth
+from localcore_gateway.targets.openapi_target import _build_auth
 
 _RESTJSON1 = "aws.protocols#restJson1"
 _MAX_MODEL_BYTES = 10_000_000  # the real gateway's documented 10 MB cap
@@ -65,15 +62,6 @@ _PRELUDE = {
     "smithy.api#Document": {},
     "smithy.api#Unit": {"type": "object", "properties": {}},
 }
-
-
-def _build_smithy_auth(a: SmithyAuthConfig) -> httpx.Auth | None:
-    """Every auth type but sigv4, which signs in the transport (see `instrument`)."""
-    if a.type == "bearer":
-        return _ApiKeyAuth("header", "Authorization", f"Bearer {a.value}")
-    if a.type == "apikey":
-        return _ApiKeyAuth(a.in_, a.name, a.value or "")
-    return None
 
 
 class _Model:
@@ -389,18 +377,10 @@ class SmithyTarget(Target):
                 ),
                 f"is bound by operation {op.name!r} in the Smithy model",
             )
-        signer = None
-        if cfg.auth.type == "sigv4":
-            signer = _SigV4Auth(
-                cfg.auth,
-                service=cfg.auth.service or "",
-                kind="smithy",
-                signed_headers=cfg.metadata_configuration.allowed_request_headers,
-            )
         self._client = instrument(
-            httpx.AsyncClient(base_url=cfg.base_url, timeout=cfg.timeout_sec, auth=_build_smithy_auth(cfg.auth)),
+            httpx.AsyncClient(base_url=cfg.base_url, timeout=cfg.timeout_sec, auth=_build_auth(cfg.auth)),
             cfg.base_url,
-            signer=signer,
+            signer=build_signer(cfg, "smithy"),
         )
 
     @property

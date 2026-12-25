@@ -175,13 +175,28 @@ Exactly one of `spec` / `spec_file` is required.
 
 | Key | Type | Default | Notes |
 |---|---|---|---|
-| `type` | `none` \| `apikey` \| `bearer` | `none` | |
+| `type` | `none` \| `apikey` \| `bearer` \| `sigv4` | `none` | |
 | `in` | `header` \| `query` | `header` | where the API key goes (`apikey`) |
 | `name` | string | `X-API-Key` | header/query param name (`apikey`) |
 | `value` | string | – | the key / token (required for `apikey` / `bearer`) |
+| `service` | string | – | `sigv4` (**required**): the signing scope — the AWS service behind the target, e.g. `execute-api`, `lambda` |
+| `region` | string | profile chain's region | `sigv4`: signing region (AWS: the gateway's region); no region anywhere is a startup error |
+| `profile` | string | default credential chain | `sigv4`: AWS profile (local-only) |
 
 `bearer` sends `Authorization: Bearer <value>`. OAuth 2LO is not supported
 (intentionally out of scope locally).
+
+`sigv4` is AgentCore's
+[`iamCredentialProvider`](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-outbound-auth.html):
+every request is signed for `service` in `region`, body included. AWS signs
+with the gateway's service role; here the credentials come from `profile` or
+the default chain, so they may be allowed more or less than that role. Missing
+credentials are a startup error. Requires the `aws` extra
+(`pip install 'localcore-gateway[aws]'`).
+
+```yaml
+    auth: { type: sigv4, service: execute-api, region: us-east-1 }
+```
 
 ```yaml
 targets:
@@ -318,9 +333,11 @@ the real gateway scopes by user session).
 ### `auth` (`OpenAPIAuthConfig`) — outbound, `url` mode only
 
 Reuses the same shape **and** engine as the OpenAPI target's `auth` (see
-above): bearer, or a static API key in a header or query param. It is applied
-as an `httpx.Auth` on every request the MCP client transport makes, so
-query-param keys work here too.
+above): bearer, a static API key in a header or query param, or `sigv4`. It is
+applied to every request the MCP client transport makes, so query-param keys
+work here too, and with `sigv4` the whole session is signed: `initialize`,
+notifications, the GET stream and the closing DELETE, not only calls. For an
+MCP server hosted on AgentCore Runtime, `service` is `bedrock-agentcore`.
 
 ```yaml
 targets:
@@ -501,17 +518,10 @@ Static for `lcgw sync` purposes (the model is config; restart to re-read).
 
 ### `auth` (`SmithyAuthConfig`)
 
-`none` / `apikey` / `bearer` behave exactly like the OpenAPI target's auth
-(local test servers). `sigv4` signs each request for a real AWS service and
-requires the `aws` extra (`pip install 'localcore-gateway[aws]'`):
-
-| Key | Type | Default | Notes |
-|---|---|---|---|
-| `type` | `none` \| `apikey` \| `bearer` \| `sigv4` | `none` | |
-| `in` / `name` / `value` | | | as in the OpenAPI `auth` (apikey/bearer) |
-| `region` | string | profile chain's region | `sigv4`: signing region |
-| `profile` | string | default credential chain | `sigv4`: AWS profile |
-| `service` | string | – | `sigv4` (**required**): the signing scope — the actual AWS service the model fronts, e.g. `lambda`, `s3` |
+Same keys and behavior as the [OpenAPI target's `auth`](#auth-openapiauthconfig--outbound).
+`none` / `apikey` / `bearer` are for local test servers; `sigv4` is for real
+AWS, with `service` naming the AWS service the model fronts. (In AWS, Smithy
+targets take no `iamCredentialProvider`, so there is no `service` to set.)
 
 ```yaml
 targets:

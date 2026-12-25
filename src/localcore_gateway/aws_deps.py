@@ -1,9 +1,9 @@
 """Gate for the optional ``aws`` extra (boto3/botocore).
 
-The real-AWS passthrough features (``type: aws-gateway`` targets and
-``lambda.backend: aws``) need boto3, which is deliberately NOT a base
-dependency -- the core gateway stays AWS-SDK-free. Import through here so a
-missing extra surfaces as a config-time error with the fix in the message.
+The real-AWS passthrough features (``type: aws-gateway`` targets,
+``lambda.backend: aws`` and SigV4 outbound auth) need boto3, which is
+deliberately NOT a base dependency -- the core gateway stays AWS-SDK-free.
+Import through here so a missing extra surfaces as a config-time error with the fix in the message.
 """
 
 from __future__ import annotations

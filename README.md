@@ -135,7 +135,7 @@ uvx --from localcore-gateway lcgw --help   # one-off, no install
 ```
 
 For the real-AWS passthrough features (`type: aws-gateway`,
-`lambda.backend: aws`), install the `aws` extra:
+`lambda.backend: aws`) and SigV4 outbound auth, install the `aws` extra:
 
 ```bash
 uv tool install 'localcore-gateway[aws]'   # or: pip install 'localcore-gateway[aws]'
@@ -220,13 +220,13 @@ tools; the handler branches on `bedrockAgentCoreToolName`.
 - All four real target types are implemented — **Lambda**, **OpenAPI**,
   **Smithy**, and **MCP-passthrough** — plus the local-only **AWS-gateway
   passthrough** and **mock** targets. Outbound auth (OpenAPI and
-  MCP-passthrough alike) covers static API key (header/query) and bearer;
+  MCP-passthrough alike) covers static API key (header/query), bearer and SigV4;
   OAuth 2LO is out of scope. Smithy accepts any restJson1 model locally
   (AWS restricts custom models to AWS services) and requires `base_url`
   (endpoint rule sets are not implemented).
-- The hybrid features (`type: aws-gateway`, `lambda.backend: aws`) require
-  the `aws` extra and real AWS credentials, and are subject to AWS-side
-  behavior (cold starts, IAM, quotas) — nothing local emulates them.
+- SigV4 outbound auth and the hybrid features (`type: aws-gateway`,
+  `lambda.backend: aws`) require the `aws` extra and real AWS credentials, and
+  are subject to AWS-side behavior (cold starts, IAM, quotas) — nothing local emulates them.
 
 ## License
 

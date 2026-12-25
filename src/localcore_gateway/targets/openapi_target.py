@@ -3,7 +3,7 @@
 AgentCore-faithful: the MCP tool name is the operation's ``operationId``
 **verbatim** (operationId is required on every operation), and the spec's own
 security schemes are ignored -- outbound auth is configured here (an API key
-in a header/query, or a bearer token), the AgentCore credential-provider
+in a header/query, a bearer token, or SigV4), the AgentCore credential-provider
 analog.
 
 FastMCP's ``OpenAPIProvider`` does the heavy lifting (spec -> HTTP request
@@ -31,6 +31,7 @@ from localcore_gateway.config import (
     OpenAPITargetConfig,
 )
 from localcore_gateway.propagation import Exchange, instrument
+from localcore_gateway.sigv4 import build_signer
 from localcore_gateway.targets.base import Target, ToolDef, ToolOutcome
 
 
@@ -54,11 +55,12 @@ class _ApiKeyAuth(httpx.Auth):
 
 
 def _build_auth(a: OpenAPIAuthConfig) -> httpx.Auth | None:
-    if a.type == "none":
-        return None
+    """Every auth type but sigv4, which signs in the transport (see `sigv4.build_signer`)."""
     if a.type == "bearer":
         return _ApiKeyAuth("header", "Authorization", f"Bearer {a.value}")
-    return _ApiKeyAuth(a.in_, a.name, a.value or "")
+    if a.type == "apikey":
+        return _ApiKeyAuth(a.in_, a.name, a.value or "")
+    return None
 
 
 class OpenAPITarget(Target):
@@ -68,6 +70,7 @@ class OpenAPITarget(Target):
         self._client = instrument(
             httpx.AsyncClient(base_url=base_url, timeout=cfg.timeout_sec, auth=_build_auth(cfg.auth)),
             base_url,
+            signer=build_signer(cfg, "openapi"),
         )
         # OpenAPIProvider builds all tools eagerly (synchronously) in __init__.
         # validate_output=False: this is a local emulator, not a contract
