@@ -80,11 +80,13 @@ from pydantic import ValidationError
 
 from localcore_gateway.config import GatewayConfig, MCPTargetConfig
 from localcore_gateway.propagation import MCP_CONNECTION_HEADERS, Exchange, active_exchange, instrument
+from localcore_gateway.sigv4 import build_signer
 from localcore_gateway.targets.base import PromptDef, ResourceDef, Target, ToolDef, ToolOutcome
 
 # Same outbound-auth semantics as OpenAPI targets (bearer / API key in a
-# header or query param): the returned httpx.Auth is applied per request by
-# the HTTP transport's underlying httpx client, so query-param keys work too.
+# header or query param / SigV4): applied per request by the HTTP transport's
+# underlying httpx client, so query-param keys work too and SigV4 covers the
+# whole session (initialize, notifications, the GET stream, DELETE).
 from localcore_gateway.targets.openapi_target import _build_auth
 
 
@@ -263,7 +265,12 @@ class MCPTarget(Target):
     def _transport(self, *, keep_alive: bool = True) -> ClientTransport:
         cfg = self._cfg
         if cfg.url:
-            return PropagatingHttpTransport(cfg.url, headers=dict(cfg.headers), auth=_build_auth(cfg.auth))
+            return PropagatingHttpTransport(
+                cfg.url,
+                headers=dict(cfg.headers),
+                auth=_build_auth(cfg.auth),
+                signer=build_signer(cfg, self._kind),
+            )
         return StdioTransport(
             command=self._gw.resolved_command(cfg),
             args=cfg.args,

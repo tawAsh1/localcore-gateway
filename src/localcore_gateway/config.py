@@ -262,14 +262,30 @@ class OpenAPIAuthConfig(BaseModel):
     """Outbound auth to the REST API (AgentCore credential-provider analog).
 
     Mirrors what AgentCore supports for OpenAPI targets: a static API key in a
-    header or query param (custom name), or a bearer token. OAuth 2LO is
+    header or query param (custom name), a bearer token, or SigV4 (AgentCore's
+    ``iamCredentialProvider``; requires the `aws` extra). OAuth 2LO is
     intentionally out of scope locally.
     """
 
-    type: Literal["none", "apikey", "bearer"] = "none"
+    type: Literal["none", "apikey", "bearer", "sigv4"] = "none"
     in_: Literal["header", "query"] = Field(default="header", alias="in")
     name: str = "X-API-Key"
     value: str | None = None
+    service: str | None = Field(
+        default=None,
+        description="SigV4 signing service (type=sigv4, required): the AWS service behind the "
+        "target, e.g. `execute-api`, `lambda`, or `bedrock-agentcore` for MCP servers on AgentCore Runtime.",
+    )
+    region: str | None = Field(
+        default=None,
+        description="Signing region (type=sigv4). Optional: falls back to the "
+        "profile chain's region (AWS: the gateway's region); no region anywhere is a startup error.",
+    )
+    profile: str | None = Field(
+        default=None,
+        description="AWS profile (type=sigv4). Default: the default credential chain. Local-only: AWS "
+        "signs with the gateway's service role.",
+    )
 
     model_config = {"populate_by_name": True}
 
@@ -277,6 +293,8 @@ class OpenAPIAuthConfig(BaseModel):
     def _check(self) -> OpenAPIAuthConfig:
         if self.type in ("apikey", "bearer") and not self.value:
             raise ValueError(f"auth.value is required when type={self.type}")
+        if self.type == "sigv4" and not self.service:
+            raise ValueError("auth.service is required when type=sigv4 (the AWS signing scope)")
         return self
 
 
@@ -339,7 +357,7 @@ class MCPTargetConfig(BaseModel):
     auth: OpenAPIAuthConfig = Field(
         default_factory=OpenAPIAuthConfig,
         description="Outbound auth to the upstream server (http only). Same shape and behavior as "
-        "OpenAPI targets: bearer, or a static API key in a header or query param.",
+        "OpenAPI targets: bearer, a static API key in a header or query param, or SigV4.",
     )
 
     # --- local, stdio (convenience only; no AWS analog) ---
@@ -522,42 +540,12 @@ class MockTargetConfig(BaseModel):
         return self
 
 
-class SmithyAuthConfig(BaseModel):
-    """Outbound auth for a Smithy target.
+class SmithyAuthConfig(OpenAPIAuthConfig):
+    """Outbound auth for a Smithy target: the OpenAPI shape.
 
-    ``none``/``apikey``/``bearer`` share the OpenAPI shape (local test
-    servers); ``sigv4`` signs for a real AWS service (requires the `aws`
-    extra) -- ``service`` is the signing scope (e.g. ``lambda``, ``s3``).
+    ``none``/``apikey``/``bearer`` are for local test servers; ``sigv4`` signs
+    for a real AWS service.
     """
-
-    type: Literal["none", "apikey", "bearer", "sigv4"] = "none"
-    in_: Literal["header", "query"] = Field(default="header", alias="in")
-    name: str = "X-API-Key"
-    value: str | None = None
-    region: str | None = Field(
-        default=None,
-        description="Signing region (type=sigv4). Optional: falls back to the "
-        "profile chain's region; no region anywhere is a startup error.",
-    )
-    profile: str | None = Field(
-        default=None,
-        description="AWS profile (type=sigv4). Default: the default credential chain.",
-    )
-    service: str | None = Field(
-        default=None,
-        description="SigV4 signing service (type=sigv4, required): the actual AWS "
-        "service the model fronts, e.g. `lambda`, `s3`.",
-    )
-
-    model_config = {"populate_by_name": True}
-
-    @model_validator(mode="after")
-    def _check(self) -> SmithyAuthConfig:
-        if self.type in ("apikey", "bearer") and not self.value:
-            raise ValueError(f"auth.value is required when type={self.type}")
-        if self.type == "sigv4" and not self.service:
-            raise ValueError("auth.service is required when type=sigv4 (the AWS signing scope)")
-        return self
 
 
 class SmithyTargetConfig(BaseModel):

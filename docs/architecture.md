@@ -47,6 +47,7 @@ return value  →  MCP tool result   (errors → MCP isError;
 | Lambda return → tool result | `gateway._to_tool_result` (dict → structured content) |
 | `toolSchema.inlinePayload` | each `ToolSpec.input_schema` in config |
 | `exceptionLevel`: detailed errors plus `_meta.debug` with `DEBUG`, else a generic message | `server.exception_level`, applied in `GatewayTool` / `GatewayPrompt` / `GatewayResource`, after history and log got the detail. Default `DEBUG`, unlike AWS's API; see [configuration.md](configuration.md#exception_level--error-detail-for-clients-exceptionlevel) |
+| Outbound IAM auth (`iamCredentialProvider`: `service`, `region`) for OpenAPI and MCP targets | `auth.type: sigv4`; signs with the local AWS credential chain or `auth.profile` instead of the gateway's service role |
 | Inbound authorizer (OAuth/JWT \| IAM) | **not implemented** — no inbound auth (local dev tool) |
 | `x_amz_bedrock_agentcore_search` | **not implemented** (intentionally omitted) |
 | `SynchronizeGatewayTargets` (`PUT /gateways/{id}/synchronize`, 202 + async) | `POST /-/sync` / `lcgw sync` — **synchronous**, returns the per-target diff directly |
@@ -104,6 +105,7 @@ describes the behavior; this is how it is built.
 | `localcore_gateway.accept` | serves MCP POSTs whatever their `Accept` header (SSE, or buffered JSON) |
 | `localcore_gateway.request_context` | the client's HTTP request as targets see it, and the headers going back |
 | `localcore_gateway.propagation` | applies a target's `metadata_configuration` to one call; the httpx transport that adds the values and signs |
+| `localcore_gateway.sigv4` | SigV4 outbound auth for OpenAPI, Smithy, MCP and aws-gateway targets (`aws` extra) |
 | `localcore_gateway.targets.base` | `Target` interface, `ToolDef`, `ToolOutcome` |
 | `localcore_gateway.targets.lambda_target` | AgentCore MCP ↔ Lambda translation |
 | `localcore_gateway.targets.openapi_target` | OpenAPI → MCP (FastMCP engine, verbatim `operationId` naming, outbound auth) |
@@ -166,8 +168,8 @@ describes the behavior; this is how it is built.
 - All four real target types are implemented — Lambda, OpenAPI, Smithy, and
   MCP-passthrough (plus local-only mock targets). OpenAPI reuses FastMCP's
   spec→HTTP engine but overrides naming to the verbatim `operationId` for
-  AgentCore fidelity; outbound auth is static API key (header/query) or
-  bearer only (no OAuth 2LO). Smithy accepts any restJson1 model locally
+  AgentCore fidelity; outbound auth is static API key (header/query),
+  bearer or SigV4 (no OAuth 2LO). Smithy accepts any restJson1 model locally
   (AWS restricts custom models to AWS services), requires `base_url` (no
   endpoint rule sets), and simplifies timestamps to date-time strings.
 - The hybrid features (`type: aws-gateway`, `lambda.backend: aws`) talk to
@@ -180,7 +182,7 @@ describes the behavior; this is how it is built.
   re-opened on a later call. Upstream catalog changes (tools, prompts,
   resources) are picked up via `lcgw sync`, not automatically. Outbound auth
   (streamable HTTP mode) reuses the OpenAPI targets' engine — static
-  headers, bearer, or an API key in a header/query param. The stdio
+  headers, bearer, an API key in a header/query param, or SigV4. The stdio
   `command` mode is a local-only convenience with no AgentCore analog.
 - Invocation history (`lcgw tail`) is an in-memory ring buffer
   (`server.history` entries, 4 KB per args/payload preview) — no

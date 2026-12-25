@@ -105,7 +105,7 @@ uv tool install localcore-gateway      # または: pipx install localcore-gatew
 uvx --from localcore-gateway lcgw --help   # 使い捨て実行(インストール不要)
 ```
 
-本物の AWS へのパススルー機能(`type: aws-gateway`、`lambda.backend: aws`)を使う場合は `aws` extra をインストールしてください。
+本物の AWS へのパススルー機能(`type: aws-gateway`、`lambda.backend: aws`)や SigV4 のアウトバウンド認証を使う場合は `aws` extra をインストールしてください。
 
 ```bash
 uv tool install 'localcore-gateway[aws]'   # または: pip install 'localcore-gateway[aws]'
@@ -185,9 +185,9 @@ lambda:
   そのため、ターゲットへ送る `Authorization` ヘッダーは設定済みのアウトバウンド認証からのみ付与されます。
 - 本物のターゲット種別 4 つ(Lambda、OpenAPI、Smithy、MCP パススルー)をすべて実装済みです(加えてローカル専用の AWS ゲートウェイパススルーとモックターゲット)。
   Smithy はローカルでは任意の restJson1 モデルを受け付け(AWS はカスタムモデルを AWS サービスに制限)、エンドポイントルールセット未実装のため `base_url` が必須です。
-  アウトバウンド認証(OpenAPI と MCP パススルー共通)は静的 API キー(ヘッダーまたはクエリ)とベアラートークンをカバーします。
+  アウトバウンド認証(OpenAPI と MCP パススルー共通)は静的 API キー(ヘッダーまたはクエリ)、ベアラートークン、SigV4 をカバーします。
   OAuth 2LO はスコープ外です。
-- ハイブリッド機能(`type: aws-gateway`、`lambda.backend: aws`)は `aws` extra と本物の AWS 認証情報が必要で、AWS 側の挙動(コールドスタート、IAM、クォータ)に従います。
+- SigV4 のアウトバウンド認証とハイブリッド機能(`type: aws-gateway`、`lambda.backend: aws`)は `aws` extra と本物の AWS 認証情報が必要で、AWS 側の挙動(コールドスタート、IAM、クォータ)に従います。
   ローカルでは何もエミュレートしません。
 
 ## ライセンス
