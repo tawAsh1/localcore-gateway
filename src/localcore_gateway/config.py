@@ -268,10 +268,11 @@ class MCPTargetConfig(BaseModel):
         "prompts/resources are not filtered.",
     )
     resource_priority: int = Field(
-        default=100,
+        default=1000,
+        ge=0,
+        le=1000,
         description="AgentCore `resourcePriority` analog: when several targets expose the same "
-        "resource URI, the lowest value wins (ties: config order). AWS documents no default; "
-        "we use 100.",
+        "resource URI, the lowest value wins (ties: config order). Range and default match AWS.",
     )
 
     @model_validator(mode="after")
@@ -341,10 +342,11 @@ class AWSGatewayTargetConfig(BaseModel):
         "Tools only: prompts/resources are not filtered.",
     )
     resource_priority: int = Field(
-        default=100,
+        default=1000,
+        ge=0,
+        le=1000,
         description="AgentCore `resourcePriority` analog: when several targets expose the same "
-        "resource URI, the lowest value wins (ties: config order). AWS documents no default; "
-        "we use 100.",
+        "resource URI, the lowest value wins (ties: config order). Range and default match AWS.",
     )
 
 

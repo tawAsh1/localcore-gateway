@@ -7,6 +7,8 @@ import abc
 from dataclasses import dataclass, field
 from typing import Any
 
+from mcp.types import CallToolResult, ElicitRequestURLParams, Icon, ToolAnnotations
+
 # AgentCore Gateway tool-name convention: <target>___<tool>. Kept here (the
 # leaf module) so both the gateway and targets can use it without a cycle.
 # AWS documents the same convention for prompts (see
@@ -22,6 +24,12 @@ class ToolDef:
     description: str
     input_schema: dict[str, Any]
     output_schema: dict[str, Any] | None = None
+    # Descriptive metadata an upstream MCP server declared; exposed verbatim.
+    # Only MCP targets have any.
+    title: str | None = None
+    annotations: ToolAnnotations | None = None
+    icons: list[Icon] | None = None
+    meta: dict[str, Any] | None = None  # the tool's `_meta`
 
 
 @dataclass
@@ -50,11 +58,21 @@ class ResourceDef:
 
 @dataclass
 class ToolOutcome:
-    """Backend-neutral result of a tool call; the gateway adapts it to MCP."""
+    """Backend-neutral result of a tool call; the gateway adapts it to MCP.
+
+    ``payload`` is always set: history, ``lcgw invoke`` and contract checks
+    read it. The two MCP-only fields take precedence over it on the wire,
+    where a payload would lose information.
+    """
 
     payload: Any
     is_error: bool = False
     logs: list[str] = field(default_factory=list)
+    # The upstream's own result (success or isError), sent on verbatim.
+    mcp_result: CallToolResult | None = None
+    # The upstream demands a URL elicitation: answered with JSON-RPC error
+    # -32042 instead of a tool result.
+    url_elicitation: ElicitRequestURLParams | None = None
 
 
 class Target(abc.ABC):
@@ -67,8 +85,9 @@ class Target(abc.ABC):
 
     # AgentCore's `resourcePriority` analog: when several targets expose the
     # same resource URI, the lowest value wins. Only meaningful for targets
-    # that expose resources (MCP targets set it from config).
-    resource_priority: int = 100
+    # that expose resources (MCP targets set it from config). AWS: 0-1000,
+    # default 1000.
+    resource_priority: int = 1000
 
     @property
     @abc.abstractmethod
