@@ -114,6 +114,12 @@ requires `Accept: text/event-stream`.
 `tools/list` returns the aggregated catalog (all `<target>___<tool>` names
 with their JSON Schemas). Agents discover tools from that list.
 
+Like the real gateway, it returns
+[30 tools per page](configuration.md#tools_page_size--toolslist-paging). The
+FastMCP client above follows the pages by itself; a client that does not has to
+repeat the request with the `nextCursor` it got, or it misses tools. In Strands,
+`list_tools_sync()` returns one page; pass its `pagination_token` to get the next.
+
 AgentCore's builtin semantic tool-search tool
 (`x_amz_bedrock_agentcore_search`) is **not implemented** here — it was
 intentionally omitted. Agents that depend on it on real AWS should not assume

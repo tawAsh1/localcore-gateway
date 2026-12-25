@@ -513,6 +513,10 @@ class MCPTarget(Target):
             # call_tool_mcp (not call_tool): the raw protocol result carries
             # isError as data instead of raising, which maps 1:1 onto
             # ToolOutcome.
+            # The SDK's client looks up the tool's output schema in its first
+            # tools/list page only, and warns on every call of a later tool.
+            schemas = getattr(client.session, "_tool_output_schemas", {})
+            schemas[tool_name] = self._tools[tool_name].output_schema
             with self._exchange():
                 res = await client.call_tool_mcp(tool_name, arguments, progress_handler=progress_handler)
         except Exception as exc:  # noqa: BLE001  # any failure -> tool error

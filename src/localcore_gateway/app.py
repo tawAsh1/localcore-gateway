@@ -92,7 +92,7 @@ def build_app(cfg: GatewayConfig) -> tuple[Any, Any, list[Any]]:
     # Like AWS, refuse malformed requests with HTTP 400 and serve any Accept
     # header, where the SDK alone answers 200 and 406.
     middleware = [
-        Middleware(RequestCheckMiddleware, path=cfg.server.path),
+        Middleware(RequestCheckMiddleware, path=cfg.server.path, supported_versions=cfg.server.supported_versions),
         Middleware(AcceptCompatMiddleware, path=cfg.server.path),
     ]
     # Only when needed, since it holds back the start of SSE responses.

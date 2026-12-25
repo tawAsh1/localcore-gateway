@@ -14,7 +14,7 @@ _TOOL = {"name": "add", "description": "adds", "inputSchema": {"type": "object"}
 
 def _cfg(**overrides) -> GatewayConfig:
     raw = {
-        "server": {"name": "my-gateway"},
+        "server": {"name": "my-gateway", "supported_versions": ["2025-11-25"]},
         "targets": [
             {
                 "type": "lambda",
@@ -565,6 +565,17 @@ def test_url_mode_mcp_target_is_not_a_notice():
     assert _messages(cfg, "NOTICE") == []
 
 
+def test_unset_supported_versions_is_a_notice():
+    [finding] = preflight(_cfg(server={}))
+    assert (finding.severity, finding.location) == ("NOTICE", "server.supported_versions")
+    assert "2025-03-26 only" in finding.message
+
+
+@pytest.mark.parametrize(("length", "errors"), [(0, 1), (1, 0), (2048, 0), (2049, 1)])
+def test_instructions_length_is_error(length, errors):
+    assert len(_messages(_cfg(server={"instructions": "x" * length}), "ERROR")) == errors
+
+
 def test_preflight_constructs_no_targets():
     # An unreachable MCP upstream must not matter: preflight is config-only
     # (target construction would fire eager discovery against the URL).
@@ -585,6 +596,7 @@ def test_cli_clean_config_exits_zero(tmp_path, capsys):
     path = _write(
         tmp_path,
         {
+            "server": {"supported_versions": ["2025-11-25"]},
             "targets": [
                 {
                     "type": "lambda",
@@ -592,7 +604,7 @@ def test_cli_clean_config_exits_zero(tmp_path, capsys):
                     "lambda": {"backend": "native", "handler": "h.handler"},
                     "tools": [_TOOL],
                 }
-            ]
+            ],
         },
     )
     assert main(["preflight", "-c", path]) == 0
@@ -603,6 +615,7 @@ def test_cli_error_exits_one(tmp_path, capsys):
     path = _write(
         tmp_path,
         {
+            "server": {"supported_versions": ["2025-11-25"]},
             "targets": [
                 {
                     "type": "lambda",
@@ -610,7 +623,7 @@ def test_cli_error_exits_one(tmp_path, capsys):
                     "lambda": {"backend": "native", "handler": "h.handler"},
                     "tools": [_TOOL],
                 }
-            ]
+            ],
         },
     )
     assert main(["preflight", "-c", path]) == 1

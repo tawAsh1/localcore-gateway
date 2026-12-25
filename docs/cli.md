@@ -150,11 +150,11 @@ lcgw preflight -c gateway.yaml [--strict]
 |---|---|
 | `ERROR` | hard validation — the deploy **will** be rejected, or the target ends up `FAILED` |
 | `WARN` | over a service quota, or a construct AWS documents as unsupported without saying that the deploy is rejected |
-| `NOTICE` | local-only constructs — nothing to deploy |
+| `NOTICE` | local-only constructs, where there is nothing to deploy, and a default that differs from AWS's |
 
 | Applies to | `ERROR` | `WARN` |
 |---|---|---|
-| gateway | name not matching `([0-9a-zA-Z][-]?){1,48}` | >100 targets |
+| gateway | name not matching `([0-9a-zA-Z][-]?){1,48}`; `instructions` empty or over 2048 characters | >100 targets |
 | every target | name not matching `([0-9a-zA-Z][-]?){1,100}` (underscores are NOT allowed, though they pass locally) | `timeout_sec` >900 s (the 15-minute invocation timeout, **not adjustable**); >10 names in a `metadata_configuration` list |
 | `lambda` | empty tool description; tool schemas beyond AgentCore's [SchemaDefinition](#lambda-tool-schemas) | >1000 tools; tool names >256 chars; inline tool-schema payload >1 MB; a top-level schema type other than `object` |
 | `mcp` (`url` mode) | URL not matching `https://.*` | |
@@ -162,7 +162,8 @@ lcgw preflight -c gateway.yaml [--strict]
 | `smithy` | model over 10 MB | |
 
 `NOTICE` marks `type: mock`, `type: aws-gateway`, and MCP targets in stdio
-`command` mode; `mock` tools are still checked for descriptions and quotas,
+`command` mode, and a missing `server.supported_versions`: a gateway created
+without it accepts protocol version 2025-03-26 only. `mock` tools are still checked for descriptions and quotas,
 but not against `SchemaDefinition`. Quotas other than the invocation timeout are adjustable
 defaults and may differ per account.
 
@@ -184,6 +185,7 @@ ERROR  targets[demo].tools[convert]: unsupported JSON Schema keywords: enum; ...
 - Constraint sources (checked as of 2026-12):
   [CreateGateway](https://docs.aws.amazon.com/bedrock-agentcore-control/latest/APIReference/API_CreateGateway.html),
   [CreateGatewayTarget](https://docs.aws.amazon.com/bedrock-agentcore-control/latest/APIReference/API_CreateGatewayTarget.html),
+  [MCPGatewayConfiguration](https://docs.aws.amazon.com/bedrock-agentcore-control/latest/APIReference/API_MCPGatewayConfiguration.html),
   [SchemaDefinition](https://docs.aws.amazon.com/bedrock-agentcore-control/latest/APIReference/API_SchemaDefinition.html),
   [McpServerTargetConfiguration](https://docs.aws.amazon.com/bedrock-agentcore-control/latest/APIReference/API_McpServerTargetConfiguration.html),
   [OpenAPI targets](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-schema-openapi.html),

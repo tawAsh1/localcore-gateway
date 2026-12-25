@@ -8,12 +8,14 @@ before you deploy. Three severities:
 * WARN   -- service quotas (adjustable per account unless the message says
   otherwise), and constructs AWS documents as unsupported without documenting
   that the deploy is rejected.
-* NOTICE -- local-only constructs with no AWS analog; nothing to deploy.
+* NOTICE -- local-only constructs with no AWS analog, where there is nothing
+  to deploy, and defaults that differ from AWS's.
 
 Constraint sources (checked as of 2026-12):
 
 * https://docs.aws.amazon.com/bedrock-agentcore-control/latest/APIReference/API_CreateGateway.html
 * https://docs.aws.amazon.com/bedrock-agentcore-control/latest/APIReference/API_CreateGatewayTarget.html
+* https://docs.aws.amazon.com/bedrock-agentcore-control/latest/APIReference/API_MCPGatewayConfiguration.html
 * https://docs.aws.amazon.com/bedrock-agentcore-control/latest/APIReference/API_SchemaDefinition.html
 * https://docs.aws.amazon.com/bedrock-agentcore-control/latest/APIReference/API_McpServerTargetConfiguration.html
 * https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-add-target-lambda.html
@@ -44,6 +46,9 @@ from localcore_gateway.config import GatewayConfig, OpenAPITargetConfig, ToolSpe
 # --- CreateGateway / CreateGatewayTarget name patterns (hard validation) ---
 _GATEWAY_NAME_RE = re.compile(r"([0-9a-zA-Z][-]?){1,48}")
 _TARGET_NAME_RE = re.compile(r"([0-9a-zA-Z][-]?){1,100}")
+
+# --- MCPGatewayConfiguration.instructions length (hard validation) ---
+_MAX_INSTRUCTIONS = 2048
 
 # --- McpServerTargetConfiguration.endpoint pattern (hard validation) ---
 _MCP_ENDPOINT_RE = re.compile(r"https://.*")
@@ -460,6 +465,26 @@ def preflight(cfg: GatewayConfig) -> list[Finding]:
                 f"gateway name {cfg.server.name!r} is rejected by CreateGateway: "
                 "must be alphanumeric with single hyphens in between, at most 48 characters "
                 "(pattern ([0-9a-zA-Z][-]?){1,48})",
+            )
+        )
+
+    instructions = cfg.server.instructions
+    if instructions is not None and not 1 <= len(instructions) <= _MAX_INSTRUCTIONS:
+        findings.append(
+            Finding(
+                "ERROR",
+                "server.instructions",
+                f"{len(instructions)} characters is rejected by CreateGateway: must be 1 to {_MAX_INSTRUCTIONS}",
+            )
+        )
+
+    if cfg.server.supported_versions is None:
+        findings.append(
+            Finding(
+                "NOTICE",
+                "server.supported_versions",
+                "not set: clients may use any protocol version here, but a gateway created without "
+                "supportedVersions accepts 2025-03-26 only",
             )
         )
 

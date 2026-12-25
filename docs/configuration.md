@@ -41,6 +41,9 @@ files it references (`spec_file`, `tool_schema_file`, `env_file`).
 | `history` | int | `1000` | invocation-history ring buffer size (backs `lcgw tail` / `GET /-/invocations`) |
 | `contract_checks` | `off` \| `warn` \| `error` | `off` | validate tool results against the declared output schemas (below) |
 | `exception_level` | `DEBUG` \| `NONE` | `DEBUG` | detail of the errors clients get, AgentCore's `exceptionLevel` (below). AWS's API default corresponds to `NONE` |
+| `supported_versions` | list of `2025-03-26`, `2025-06-18`, `2025-11-25` | – (all) | MCP protocol versions clients may use, AgentCore's `supportedVersions` (below). AWS's default is `2025-03-26` only |
+| `instructions` | string | – | instructions clients get on `initialize`, AgentCore's `protocolConfiguration.mcp.instructions` |
+| `tools_page_size` | int | `30` | tools per `tools/list` page (below); `0` returns all at once |
 
 ### `stateless` — serving mode
 
@@ -66,10 +69,38 @@ Forward note: the MCP spec's
 [2026-07-28 release](https://blog.modelcontextprotocol.io/posts/2026-07-28-release-candidate/)
 (final July 28, 2026) removes `Mcp-Session-Id`, the initialize handshake,
 and protocol-level sessions entirely (server-initiated interactivity becomes
-an InputRequiredResult/requestState retry pattern). The real gateway
-currently supports protocol versions 2025-03-26 / 2025-06-18 / 2025-11-25
-(sessions), which our sessions/SSE mode mirrors; this area will be reworked
-when AWS adopts the stateless spec.
+an InputRequiredResult/requestState retry pattern). The real gateway accepts
+that version if it is configured. The MCP SDK used here ends at 2025-11-25, so
+this gateway cannot serve it yet.
+
+### `supported_versions` — protocol versions
+
+The analog of AgentCore's
+[`protocolConfiguration.mcp.supportedVersions`](https://docs.aws.amazon.com/bedrock-agentcore-control/latest/APIReference/API_MCPGatewayConfiguration.html):
+
+```yaml
+server:
+  supported_versions: [2025-03-26, 2025-06-18, 2025-11-25]
+```
+
+- **Not set** (the default), clients may use every version the MCP SDK knows,
+  2024-11-05 included. A real gateway created without `supportedVersions`
+  accepts **2025-03-26 only**; `lcgw preflight` reminds you of that.
+- `initialize` answers with the requested version if it is listed, otherwise
+  with the newest one listed.
+- Any other request in a version that is not listed gets HTTP 400 and JSON-RPC
+  error `-32600`, `Unsupported protocol version: ...`. Without an
+  `MCP-Protocol-Version` header a request counts as 2025-03-26.
+- `2026-07-28` is a config error: AWS supports it, this gateway does not yet.
+
+### `tools_page_size` — `tools/list` paging
+
+Like the real gateway, `tools/list` returns 30 tools at a time, ordered by full
+name, with a `nextCursor` while there are more. A client that ignores the cursor
+sees the first page only, here as on AWS. `tools_page_size: 0` turns paging off,
+like AgentCore's `disableMcpListToolsPagination: true`; other sizes have no AWS
+analog and help to test a client's paging with few tools. Prompts and resources
+are not paged.
 
 ### `contract_checks` — catching schema drift locally
 
