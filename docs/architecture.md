@@ -91,7 +91,7 @@ a separate API, so it has no wire-level analog.
 
 ## Design decisions
 
-- **FastMCP 3.x, pinned `>=3.2,<3.3`.** The MCP/aggregation surface is reused,
+- **FastMCP 3.x, pinned `>=3.4.10,<3.5`.** The MCP/aggregation surface is reused,
   not reimplemented. Pinned because the 3.x API moves fast.
 - **One `LambdaInvoker` interface, three backends.** `native` runs one
   subprocess worker per target (no Docker, real `sys.path`/`sys.modules`
@@ -115,7 +115,7 @@ a separate API, so it has no wire-level analog.
   validates neither arguments nor results, so `server.contract_checks`
   defaults to off. The MCP SDK's wire layer would independently hard-error
   on output-schema violations; the gateway bypasses that (results are sent
-  as full CallToolResults — viable because fastmcp is pinned `<3.3`) so the
+  as full CallToolResults — viable because fastmcp is pinned `<3.5`) so the
   default stays faithful and one switch controls both sides. Note the
   python MCP SDK's *client* also validates results on its own — that's the
   consuming agent's stack, out of the gateway's hands.

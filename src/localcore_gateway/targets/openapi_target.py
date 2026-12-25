@@ -70,7 +70,7 @@ class OpenAPITarget(Target):
 
         self._tools: dict[str, Any] = {}  # operationId -> OpenAPITool
         missing: list[str] = []
-        for t in provider._tools.values():  # noqa: SLF001  # eager, pinned <3.3
+        for t in provider._tools.values():  # noqa: SLF001  # eager, pinned <3.5
             route = t._route  # noqa: SLF001  # verbatim operationId for fidelity
             op = route.operation_id
             if not op:

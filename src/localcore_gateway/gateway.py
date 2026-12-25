@@ -121,7 +121,7 @@ class GatewayTool(Tool):
         # The MCP SDK's wire layer independently hard-errors on
         # output-schema violations -- but only when the result flows as a
         # (content, structured) tuple; a full CallToolResult (meta set)
-        # bypasses it (pinned <3.3). The real gateway does no output
+        # bypasses it (pinned <3.5). The real gateway does no output
         # validation, so bypass whenever an output schema is advertised and
         # let `server.contract_checks` be the single, opt-in gate.
         meta = {"lcgw": {"contractChecks": checks}} if self.output_schema is not None else None
