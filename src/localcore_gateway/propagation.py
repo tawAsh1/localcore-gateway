@@ -50,7 +50,7 @@ class Exchange:
         self._target = target
         self._response_names = [n for n in cfg.allowed_response_headers if n.lower() not in MCP_CONNECTION_HEADERS]
         self._token: Token[Exchange | None] | None = None
-        self.headers: dict[str, str] = {}  # names as spelled in the config
+        self.headers: dict[str, str] = {}  # names as the client spelled them
         self.query: list[tuple[str, str]] = []
 
         request = current_request()
@@ -60,8 +60,13 @@ class Exchange:
         for name in cfg.allowed_request_headers:
             value = request.headers.get(name.lower())
             if value is not None and self._valid(name, value, "request"):
-                self.headers[name] = value
-        self.query = [(k, v) for k, v in request.query if k in cfg.allowed_query_parameters]
+                self.headers[request.header_names.get(name.lower(), name)] = value
+        # Of parameters that differ only in case or not at all, the first wins.
+        allowed = {n.lower() for n in cfg.allowed_query_parameters}
+        for name, value in request.query:
+            if name.lower() in allowed:
+                allowed.remove(name.lower())
+                self.query.append((name, value))
 
     def _valid(self, name: str, value: str, kind: str) -> bool:
         reason = _invalid(value)
@@ -71,12 +76,9 @@ class Exchange:
 
     def client_context(self, encoding: str) -> dict[str, Any]:
         """The Lambda ``client_context.custom`` entries; only the non-empty ones."""
-        query: dict[str, str] = {}
-        for name, value in self.query:
-            query[name] = f"{query[name]},{value}" if name in query else value
         fields = {
             "bedrockAgentCorePropagatedHeaders": self.headers,
-            "bedrockAgentCorePropagatedQueryParameters": query,
+            "bedrockAgentCorePropagatedQueryParameters": dict(self.query),
         }
         return {
             key: json.dumps(value, separators=(",", ":")) if encoding == "JSON_STRING" else dict(value)
@@ -96,10 +98,10 @@ class Exchange:
                 headers[name] = value
 
         url = request.url
-        present = set(url.params)
+        present = {k.lower() for k in url.params}
         # Appended by hand: the existing query stays as it is, and the strict
         # percent-encoding is the one SigV4 is computed over.
-        added = [f"{k}={quote(v, safe='-._~')}" for k, v in self.query if k not in present]
+        added = [f"{k}={quote(v, safe='-._~')}" for k, v in self.query if k.lower() not in present]
         if added:
             url = url.copy_with(query="&".join([url.query.decode(), *added] if url.query else added).encode())
         return httpx.Request(request.method, url, headers=headers, stream=request.stream, extensions=request.extensions)

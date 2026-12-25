@@ -114,6 +114,9 @@ _PARAM_DEFAULTS: dict[str, tuple[str, bool | None]] = {
     "cookie": ("form", True),
 }
 
+# Documented maximum per metadataConfiguration list. WARN: AWS accepted 11 headers.
+_MAX_PROPAGATED_NAMES = 10
+
 # Paths listed per finding; the rest is summarized as "and N more".
 _MAX_LISTED = 5
 
@@ -234,7 +237,13 @@ def _tool_schema_findings(tool: ToolSpec, loc: str) -> Iterator[Finding]:
         if schema.get("type") in _SCHEMA_TYPES and schema["type"] != "object"
     ]
     if top:
-        yield Finding("ERROR", loc, f"the top-level schema type must be `object` -- at {_listed(top)}")
+        # Documented as required, yet AWS accepted a top-level array.
+        yield Finding(
+            "WARN",
+            loc,
+            f"the top-level schema type should be `object`: arguments are always an object, so no call matches "
+            f"another input type -- at {_listed(top)}",
+        )
 
 
 class _OpenAPIScan:
@@ -499,6 +508,17 @@ def preflight(cfg: GatewayConfig) -> list[Finding]:
                     "(15 minutes, not adjustable): longer calls work locally but are cut off on AWS",
                 )
             )
+
+        if tc.type != "mock":
+            for field, names in tc.metadata_configuration:
+                if len(names) > _MAX_PROPAGATED_NAMES:
+                    findings.append(
+                        Finding(
+                            "WARN",
+                            f"{loc}.metadata_configuration.{field}",
+                            f"{len(names)} entries exceeds the documented maximum of {_MAX_PROPAGATED_NAMES}",
+                        )
+                    )
 
         if tc.type == "mcp" and tc.url and not _MCP_ENDPOINT_RE.fullmatch(tc.url):
             findings.append(

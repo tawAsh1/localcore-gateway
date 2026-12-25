@@ -105,9 +105,9 @@ def test_aws_sample_flow(stateless, accept):
 
         msg = _message(c.call("m___good"), sse=sse)
         assert msg["id"] == 1
-        assert msg["result"]["structuredContent"] == {"fine": 1}
+        assert msg["result"] == {"content": [{"type": "text", "text": '{"fine":1}'}], "isError": False}
 
-        assert _message(c.call("m___big"), sse=sse)["result"]["structuredContent"] == {"text": BIG}
+        assert json.loads(_message(c.call("m___big"), sse=sse)["result"]["content"][0]["text"]) == {"text": BIG}
 
         # A JSON-RPC error is a final response too.
         assert "error" in _message(c.post("no/such/method"), sse=sse)

@@ -1,0 +1,139 @@
+# Observed AWS behavior
+
+What a real AgentCore Gateway did when we called it, and where this emulator
+deliberately does something else. **Measured, not documented by AWS**: one
+account, region ap-northeast-1, 2026-12-25, with `exceptionLevel: DEBUG` unless
+stated otherwise. AWS can change any of it without notice.
+
+## Arguments
+
+- `arguments` are validated against the tool's input schema before the target is
+  called, for Lambda, OpenAPI and MCP-server targets. A failure is an ordinary
+  tool result (HTTP 200, `isError: true`) without `_meta.debug`, shown at every
+  exception level. Each error is one line:
+
+  ```
+  ValidationException - Parameter validation failed: Invalid request parameters:
+  - Field '/s' has invalid type: integer found, string expected
+  - Missing required field(s): 's'
+  - Field '/c' enum validation failed: does not have a value in the enumeration ["a"]
+  - Field '/n' minimum validation failed: must have a minimum value of 5
+  - additionalProperties validation failed: property 'extra' is not defined in the schema and the schema does not allow additional properties
+  ```
+
+- Nested fields are written `/o/k`. Types seen: integer, string, boolean,
+  object, null.
+- `1.0` is a valid integer and reaches the target as `1.0`. `1.5`, booleans and
+  null are not. Extra properties pass unless the schema forbids them.
+- Missing `arguments` count as `{}`. `arguments: null`, a list, or a call
+  without `params` is refused with HTTP 400 and JSON-RPC error `-32600`,
+  `Invalid request - Malformed JSON-RPC request`.
+
+**Here:** the same for all target types, including Smithy and mock targets, which
+were not measured. Exceptions and guesses:
+
+- `aws-gateway` targets leave validation to the deployed gateway.
+- The wording for other keywords, for union types and for missing fields of
+  nested objects is ours.
+- If the schema itself cannot be used (invalid, unresolvable `$ref`, a regular
+  expression Python does not understand), the call goes through and a WARNING is
+  logged. Remote `$ref`s are never downloaded.
+- `lcgw invoke` calls the target directly, without validation.
+
+## Lambda results
+
+- The return value is re-serialized as compact JSON, non-ASCII kept: the string
+  `plain` becomes the text `"plain"` with its quotes, `None` becomes `null`,
+  `1.0` stays `1.0`.
+- An object whose `content` is a list is the MCP result itself, with `isError`,
+  `structuredContent`, `_meta` and images; `content: []` too.
+- Objects with a string `content`, with only `isError`, with `errorMessage` or
+  with `statusCode` are ordinary data.
+- Results are not validated against `outputSchema`. The schema does not appear
+  in `tools/list`, and results have no `structuredContent` unless the function
+  returned an MCP result with one (protocol versions 2025-03-26, 2025-06-18 and
+  2025-11-25).
+- A function error is the function's error JSON, as text and in `_meta.debug`. A
+  timeout is
+  `{"errorType":"Sandbox.Timedout","errorMessage":"RequestId: <id> Error: Task timed out after 15.00 seconds"}`.
+
+**Here:** the same, for the canned responses of mock targets too. Differences:
+
+- AWS sends invalid content blocks on to the client. The MCP SDK cannot, so the
+  call fails with an `InvalidToolResult` error that names the problem.
+- Error JSON is compacted like results. Whitespace on AWS may differ.
+
+## OpenAPI results
+
+- A JSON body becomes compact JSON text. Text and empty bodies become
+  `{"content":"hello"}` and `{"content":""}`.
+- An HTTP error is
+  `Client error: API request failed with status: 404 - {"why": "nf"}`, with the
+  body as received, and in `_meta.debug`. With the exception level off it is
+  `An internal error occurred. Please retry later.`
+
+**Here:** the same. `Server error: ...` for 5xx, and results without
+`structuredContent`, are our reading; neither was measured. Smithy targets were
+not measured at all: successful results have the same form, errors do not.
+
+## MCP-server targets
+
+- `outputSchema`, `structuredContent`, `title`, `annotations`, `_meta` and
+  `icons` are kept (2025-06-18 and 2025-11-25).
+- A JSON-RPC error from the upstream becomes an `isError` result with the text
+  `McpException - MCP invocation failed: <upstream message>`, without
+  `_meta.debug`, and is **not** hidden when the exception level is off. An
+  upstream HTTP 401 or 403 reads
+  `... failed: Authorization error when sending message`.
+- `prompts/get` and `resources/read` get the same kind of `isError` result, with
+  `MCP getPrompt failed` and `MCP readResource failed`.
+- `-32042` (URL elicitation) stays a JSON-RPC error with its `data`.
+
+**Here:** the same, with these differences:
+
+- `prompts/get` and `resources/read` answer with a JSON-RPC error that has AWS's
+  text and the upstream's code and `data` (`-32603` for HTTP 401 and 403).
+  AWS's `isError` result is not a valid result of these methods: clients fail
+  while parsing it instead of showing the message.
+- For `aws-gateway` targets the upstream's message is passed on without the
+  `McpException` prefix, since a deployed gateway has already written it.
+
+## Unknown names
+
+An unknown tool, prompt or resource is HTTP 200 with JSON-RPC error `-32602`,
+`Unknown tool: X`, at every exception level. AWS says "tool" for all three.
+**Here:** the same.
+
+## Header and query parameter propagation
+
+- Header names match case-insensitively and reach a Lambda in the client's own
+  spelling. Empty values are kept, the first of several headers wins, and names
+  with underscores are dropped.
+- Query parameter names match case-insensitively and are delivered as the client
+  sent them. Values are URL-decoded, empty ones kept, and the first of several
+  wins.
+- For Lambda targets the values have to fit in the client context. A 3000-byte
+  header value worked; one of 3500 bytes failed with an error starting
+  `Invalid request to Lambda function`.
+
+**Here:** the same. Notes:
+
+- AWS documents a limit of 3583 bytes for the base64-encoded client context, but
+  3000 bytes would already exceed that once encoded. We apply 3583 bytes to the
+  JSON before encoding, which agrees with both measurements. The exact limit and
+  the rest of the error text are guesses.
+- The client's spelling is only known under `lcgw serve`, `lcgw dev` and
+  `localcore_gateway.testing`. Other ASGI servers lower-case header names, and
+  then the spelling of the allowlist is used.
+
+## Creating targets
+
+- Allowlisting `Cookie` or `X-Amzn-*` headers is rejected
+  (`Header 'X' is restricted and cannot be configured`), and so are names that
+  differ only in case (`Duplicate header name`).
+- 11 headers were accepted, although the documentation says 10.
+- A top-level `array` input schema was accepted. An unknown schema type was
+  rejected.
+
+**Here:** the rejected ones are config or `lcgw preflight` errors, the accepted
+ones preflight warnings.

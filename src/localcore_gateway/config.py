@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import yaml
-from pydantic import AfterValidator, BaseModel, Field, model_validator
+from pydantic import AfterValidator, BaseModel, Field, field_validator, model_validator
 from pydantic.json_schema import SkipJsonSchema
 
 # `${NAME}` (expanded from the environment) or `$${NAME}` (escape: literal
@@ -98,22 +98,29 @@ class MetadataConfiguration(BaseModel):
 
     allowed_request_headers: list[_PropagatedHeader] = Field(
         default_factory=list,
-        max_length=10,
         description="Client request headers sent on to the target (case-insensitive).",
     )
     allowed_response_headers: list[_PropagatedHeader] = Field(
         default_factory=list,
-        max_length=10,
         description="Target response headers returned to the client (case-insensitive).",
     )
     allowed_query_parameters: list[_PropagatedParameter] = Field(
         default_factory=list,
-        max_length=10,
-        description="Query parameters of the gateway URL sent on to the target (case-sensitive).",
+        description="Query parameters of the gateway URL sent on to the target (case-insensitive).",
     )
 
     # A typo here would silently propagate nothing.
     model_config = {"extra": "forbid"}
+
+    @field_validator("allowed_request_headers", "allowed_response_headers")
+    @classmethod
+    def _check_duplicates(cls, names: list[str]) -> list[str]:
+        seen: set[str] = set()
+        for name in names:
+            if name.lower() in seen:
+                raise ValueError(f"duplicate header name {name!r} (names are case-insensitive)")
+            seen.add(name.lower())
+        return names
 
     def __bool__(self) -> bool:
         return bool(self.allowed_request_headers or self.allowed_response_headers or self.allowed_query_parameters)
@@ -131,7 +138,7 @@ class MetadataConfiguration(BaseModel):
             self.reject_request_headers(_SIGV4_HEADERS, "is set by the target's SigV4 auth")
         elif auth.type == "apikey" and auth.in_ == "header":
             self.reject_request_headers([auth.name], "is the header of the target's API key")
-        elif auth.type == "apikey" and auth.name in self.allowed_query_parameters:
+        elif auth.type == "apikey" and auth.name.lower() in (n.lower() for n in self.allowed_query_parameters):
             raise ValueError(
                 f"metadata_configuration.allowed_query_parameters: {auth.name!r} is the parameter of the "
                 "target's API key"
@@ -223,7 +230,8 @@ class ToolSpec(BaseModel):
     output_schema: dict[str, Any] | None = Field(
         default=None,
         alias="outputSchema",
-        description="Optional output schema (AgentCore ToolDefinition.outputSchema); advertised via MCP tools/list.",
+        description="Optional output schema (AgentCore ToolDefinition.outputSchema), used by "
+        "`server.contract_checks`. As on AWS, tools/list does not show it.",
     )
 
     model_config = {"populate_by_name": True}
@@ -506,7 +514,8 @@ class MockToolSpec(ToolSpec):
 
     response: Any = Field(
         default=None,
-        description="Canned payload, returned verbatim (any YAML value; `response: null` is valid).",
+        description="Canned payload, handled like the return value of a Lambda function "
+        "(any YAML value; `response: null` is valid).",
     )
     error: MockErrorSpec | None = Field(
         default=None,
@@ -525,7 +534,7 @@ class MockTargetConfig(BaseModel):
     """A mock gateway target: tools declared entirely in config, canned outcomes.
 
     Local-only, no AWS analog -- develop and test the agent before the real
-    tools exist. Each tool is a normal ToolSpec (schemas advertised as usual)
+    tools exist. Each tool is a normal ToolSpec (input schema advertised as usual)
     plus a canned `response` or `error`.
     """
 
@@ -615,9 +624,10 @@ class ServerConfig(BaseModel):
     )
     contract_checks: Literal["off", "warn", "error"] = Field(
         default="off",
-        description="Validate tool arguments/results against the declared JSON Schemas. "
-        "off (default) = faithful (the real gateway does not validate); warn = pass through "
-        "but log + flag the invocation record; error = return a ContractViolation error.",
+        description="Validate tool results against the declared output schemas. "
+        "off (default) = faithful (the real gateway does not validate results); warn = pass through "
+        "but log + flag the invocation record; error = return a ContractViolation error. "
+        "Arguments are always validated, as on AWS.",
     )
     exception_level: Literal["DEBUG", "NONE"] = Field(
         default="DEBUG",

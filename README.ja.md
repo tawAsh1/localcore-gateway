@@ -24,7 +24,9 @@ AgentCore Gateway には公式のローカルエミュレータがありませ�
 - **インタラクティブパススルー(MCP ターゲット)**:呼び出し中の**進捗**と**ログ**の通知を発生と同時に呼び出し元へストリーミングし、下流サーバーからの**エリシテーション**(フォームモード)と**サンプリング**のリクエストをクライアントへ中継して回答を下流へ返します。
   本物のゲートウェイが文書化しているのと同じパススルーです。
 - **ターゲット集約**:すべての `(target, tool)` が `target___tool` という名前の 1 つの MCP ツールとして公開されます(AgentCore のトリプルアンダースコア規約)。
-- **AgentCore Lambda コントラクト**:ツール引数は Lambda の event として渡され、ツールの識別子は `context.client_context.custom['bedrockAgentCoreToolName']` で届き、Lambda の戻り値がツール結果になります。
+- **AgentCore Lambda コントラクト**:ツール引数は Lambda の event として渡され、ツールの識別子は `context.client_context.custom['bedrockAgentCoreToolName']` で届き、Lambda の戻り値が JSON テキストとしてツール結果になります。
+- **引数の検証**:ターゲットを呼び出す前に、引数をツールの入力スキーマに対して検証します。
+  エラーの文面も本物のゲートウェイに合わせています。
 - **OpenAPI ターゲット**:REST API の仕様が MCP ツールになります。
   ツール名はオペレーションの `operationId` そのままで、本物のゲートウェイと同じくスラッグ化しません。
   仕様側の security 定義は無視されます(認証は別途設定)。
@@ -71,9 +73,9 @@ targets:
 - **モックターゲット**(`type: mock`):ツールを設定ファイルだけで宣言し、あらかじめ決めた応答やエラーを返します。
   実物のツールができる前にエージェント側を開発できます。
   AWS 側に対応物はありません。
-- **コントラクトチェック**(`server.contract_checks: warn|error`):ツールの引数と結果を、宣言された JSON Schema に対してゲートウェイで検証します。
+- **コントラクトチェック**(`server.contract_checks: warn|error`):ツールの結果を、宣言された出力スキーマに対してゲートウェイで検証します。
   スキーマとハンドラーのずれをデプロイ前に手元で検出できます。
-  デフォルトはオフです(本物のゲートウェイは検証しないため)。
+  デフォルトはオフです(本物のゲートウェイは結果を検証しないため)。
 - **`localcore_gateway.testing`**:公開の pytest ヘルパーです。
   `serve_gateway` がゲートウェイ全体を一時ポートで起動し、`call_tool` で単発のアサーションが書けます。
   [Testing your handlers](docs/testing.md) を参照してください。
@@ -95,6 +97,7 @@ targets:
 - [Configuration reference](docs/configuration.md):全設定フィールド
 - [Writing Lambda handlers](docs/lambda-handlers.md):ハンドラーコントラクト、マルチツール、エラー、ログ、native と sam の違い
 - [Testing your handlers](docs/testing.md):`localcore_gateway.testing`、モックターゲット、pytest でのコントラクトチェック
+- [Observed AWS behavior](docs/aws-observed-behavior.md):本物のゲートウェイで実測した挙動と、このエミュレータとの違い
 - [CLI reference](docs/cli.md):`serve` / `dev` / `tools` / `invoke` / `sync` / `tail` / `schema` / `preflight`
 - [Connecting agents](docs/connecting-agents.md):MCP クライアントの接続、本物の AWS への昇格
 

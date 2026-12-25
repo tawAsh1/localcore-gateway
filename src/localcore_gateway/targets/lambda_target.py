@@ -13,13 +13,39 @@ Lambda's return value becomes the MCP tool result.
 
 from __future__ import annotations
 
+import json
 import uuid
 from typing import Any
+
+from mcp.types import CallToolResult
+from pydantic import ValidationError
 
 from localcore_gateway.config import GatewayConfig, LambdaTargetConfig
 from localcore_gateway.lambda_emu import make_invoker
 from localcore_gateway.propagation import Exchange
 from localcore_gateway.targets.base import NAME_SEP, Target, ToolDef, ToolOutcome
+
+# AWS documents 3583 bytes for the base64 form, but a 3000-byte header value
+# got through and a 3500-byte one did not. That fits this limit on the JSON.
+_MAX_CLIENT_CONTEXT = 3583
+
+
+def lambda_outcome(payload: Any, logs: list[str] | None = None) -> ToolOutcome:
+    """What a function's return value becomes: an MCP result if it looks like one, else data."""
+    logs = logs or []
+    if not isinstance(payload, dict) or not isinstance(payload.get("content"), list):
+        return ToolOutcome(payload=payload, logs=logs)
+    try:
+        result = CallToolResult.model_validate(payload)
+    except ValidationError as exc:
+        # AWS sends these on, and it is the client that fails to read them.
+        problems = "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors()[:3])
+        return ToolOutcome(
+            payload={"errorType": "InvalidToolResult", "errorMessage": f"returned an invalid MCP result: {problems}"},
+            is_error=True,
+            logs=logs,
+        )
+    return ToolOutcome(payload=payload, is_error=result.isError, logs=logs, mcp_result=result)
 
 
 class LambdaTarget(Target):
@@ -73,6 +99,13 @@ class LambdaTarget(Target):
             "bedrockAgentCoreToolName": f"{self._cfg.name}{NAME_SEP}{tool_name}",
             **exchange.client_context(self._cfg.lambda_.propagated_headers_encoding),
         }
+        size = len(json.dumps({"custom": client_context}, ensure_ascii=False, separators=(",", ":")).encode())
+        if size > _MAX_CLIENT_CONTEXT:
+            return ToolOutcome(
+                payload=f"Invalid request to Lambda function: the client context with the propagated headers and "
+                f"query parameters is {size} bytes, over the limit of {_MAX_CLIENT_CONTEXT}",
+                is_error=True,
+            )
         try:
             result = await self._invoker.invoke(arguments, client_context=client_context)
         except Exception as exc:  # noqa: BLE001  # init failure / sam endpoint down -> tool error
@@ -80,11 +113,9 @@ class LambdaTarget(Target):
                 payload={"errorMessage": str(exc), "errorType": type(exc).__name__},
                 is_error=True,
             )
-        return ToolOutcome(
-            payload=result.payload,
-            is_error=result.errored,
-            logs=result.logs,
-        )
+        if result.errored:
+            return ToolOutcome(payload=result.payload, is_error=True, logs=result.logs)
+        return lambda_outcome(result.payload, result.logs)
 
     async def aclose(self) -> None:
         await self._invoker.aclose()

@@ -60,7 +60,7 @@ async def test_tool_call_and_admin_in_both_modes(stateless):
     with _gateway(stateless) as base:
         async with Client(f"{base}/mcp") as c:
             res = await c.call_tool("m___good", {})
-            assert res.structured_content == {"fine": 1}
+            assert res.content[0].text == '{"fine":1}'
         # Admin routes are plain HTTP next to the MCP app; lifespan (the
         # SDK session manager in session mode) must be running for both.
         async with httpx.AsyncClient() as hc:
@@ -78,21 +78,14 @@ async def test_mcp_passthrough_round_trip_in_both_modes(stateless):
 
 
 @pytest.mark.parametrize("stateless", [False, True], ids=["sessions", "stateless"])
-async def test_contract_bypass_pin_in_both_modes(stateless, monkeypatch):
-    # Pin: contract_checks=off means an output-schema-violating payload
-    # passes through untouched -- the full-CallToolResult path skipping the
-    # SDK's output validation must hold in the SSE mode too.
-    async def _noop(_self, _name, _result):
-        return None
-
-    from mcp.client.session import ClientSession
-
-    monkeypatch.setattr(ClientSession, "_validate_tool_result", _noop)
+async def test_contract_bypass_pin_in_both_modes(stateless):
+    # Pin: contract_checks=off means an output-schema-violating payload passes
+    # through untouched, in the SSE mode too.
     with _gateway(stateless) as base:
         async with Client(f"{base}/mcp") as c:
             res = await c.call_tool("m___bad", {}, raise_on_error=False)
         assert not res.is_error
-        assert res.structured_content == {"ok": "not-a-bool"}
+        assert res.content[0].text == '{"ok":"not-a-bool"}'
 
 
 async def test_session_id_issued_only_in_session_mode():

@@ -27,13 +27,14 @@ from typing import Any, Literal
 
 import jsonschema
 from fastmcp import FastMCP
-from fastmcp.exceptions import FastMCPError
+from fastmcp.exceptions import FastMCPError, NotFoundError
 from fastmcp.prompts import Message, Prompt, PromptArgument, PromptResult
 from fastmcp.resources import Resource, ResourceContent, ResourceResult, ResourceTemplate
 from fastmcp.tools import Tool, ToolResult
 from mcp.shared.exceptions import McpError, UrlElicitationRequiredError
-from mcp.types import CONNECTION_CLOSED, INTERNAL_ERROR, ElicitRequestURLParams, ErrorData
+from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, ErrorData
 from mcp.types import Tool as MCPTool
+from pydantic import AnyUrl
 from pydantic.json_schema import SkipJsonSchema
 from referencing.exceptions import Unresolvable
 
@@ -41,6 +42,8 @@ from localcore_gateway.config import GatewayConfig
 from localcore_gateway.history import InvocationLog
 from localcore_gateway.targets.base import NAME_SEP, PromptDef, ResourceDef, Target, ToolDef, ToolOutcome
 from localcore_gateway.targets.lambda_target import LambdaTarget
+from localcore_gateway.targets.mcp_target import UpstreamError
+from localcore_gateway.validation import argument_error
 
 log = logging.getLogger("lcgw")
 
@@ -53,22 +56,12 @@ ExceptionLevel = Literal["DEBUG", "NONE"]
 _GENERIC_ERROR = "An internal error occurred. Please retry later."
 
 
-def _to_tool_result(payload: Any, meta: dict[str, Any] | None = None) -> ToolResult:
-    if isinstance(payload, str):
-        return ToolResult(content=payload, meta=meta)
-    if isinstance(payload, dict):
-        return ToolResult(
-            content=json.dumps(payload, ensure_ascii=False, default=str),
-            structured_content=payload,
-            meta=meta,
-        )
-    if isinstance(payload, (list, int, float, bool)) or payload is None:
-        return ToolResult(content=json.dumps(payload, default=str), meta=meta)
-    return ToolResult(content=str(payload), meta=meta)
+def _to_json(payload: Any) -> str:
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
 
 
 def _error_text(payload: Any) -> str:
-    return payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False, default=str)
+    return payload if isinstance(payload, str) else _to_json(payload)
 
 
 def _to_error_result(text: str, level: str) -> ToolResult:
@@ -78,22 +71,16 @@ def _to_error_result(text: str, level: str) -> ToolResult:
     return ToolResult(content=text, meta={"debug": {"type": "text", "text": text}}, is_error=True)
 
 
-# McpErrors the MCP SDK's client makes up itself: request timeout, dropped
-# connection, HTTP 404 ("Session terminated"; the positive number is the SDK's).
-_CLIENT_SIDE_ERRORS = frozenset({408, CONNECTION_CLOSED, 32600})
-
-
 @contextlib.contextmanager
 def _exception_level(what: str, level: str) -> Iterator[None]:
     """Apply the exception level to a failing prompts/get or resources/read.
 
-    These have no ``isError``: a JSON-RPC error is the only way an upstream
-    can say "no such document", so its own ones pass, like a tool's isError.
+    An error the upstream answered with passes, like that of a tool call.
     """
     try:
         yield
     except Exception as exc:
-        if level != "NONE" or (isinstance(exc, McpError) and exc.error.code not in _CLIENT_SIDE_ERRORS):
+        if level != "NONE" or isinstance(exc, UpstreamError):
             raise
         log.warning("%s failed: %s: %s", what, type(exc).__name__, exc)
         raise McpError(ErrorData(code=INTERNAL_ERROR, message=_GENERIC_ERROR)) from exc
@@ -114,19 +101,47 @@ def _violation(instance: Any, schema: dict[str, Any], what: str) -> str | None:
     return None
 
 
-class _UrlElicitationError(FastMCPError, UrlElicitationRequiredError):
-    """JSON-RPC error -32042 that survives fastmcp's tool error handling.
+class _ProtocolError(FastMCPError, UrlElicitationRequiredError):
+    """A tools/call answered with a JSON-RPC error instead of a result.
 
     fastmcp rewraps every exception but its own as a ToolError, and the MCP
     SDK turns every exception but UrlElicitationRequiredError into an isError
-    result; being both reaches the client as the protocol error.
+    result; being both reaches the client as the protocol error, whatever its
+    code.
     """
 
-    def __init__(self, elicitation: ElicitRequestURLParams) -> None:
-        # The SDK's default message, not the upstream's: AWS also replaces it
-        # with a generic one (its exact wording is undocumented).
-        UrlElicitationRequiredError.__init__(self, [elicitation])
+    def __init__(self, error: ErrorData) -> None:
+        McpError.__init__(self, error)
         self.log_level = logging.INFO  # read by fastmcp; a normal flow, not a failure
+
+
+def _unknown_name(name: str) -> ErrorData:
+    """AWS's error for a name it does not know; it says "tool" for prompts and resources too."""
+    return ErrorData(code=INVALID_PARAMS, message=f"Unknown tool: {name}")
+
+
+class GatewayServer(FastMCP):
+    """FastMCP with AgentCore's answers to requests that no target handles."""
+
+    async def _call_tool_mcp(self, key: str, arguments: dict[str, Any]) -> Any:
+        try:
+            return await super()._call_tool_mcp(key, arguments)
+        except NotFoundError as exc:
+            raise _ProtocolError(_unknown_name(key)) from exc
+
+    async def _get_prompt_mcp(self, name: str, arguments: dict[str, Any] | None) -> Any:
+        try:
+            return await super()._get_prompt_mcp(name, arguments)
+        except NotFoundError as exc:
+            raise McpError(_unknown_name(name)) from exc
+
+    async def _read_resource_mcp(self, uri: AnyUrl | str) -> Any:
+        try:
+            return await super()._read_resource_mcp(uri)
+        except McpError as exc:
+            if isinstance(exc.__cause__, NotFoundError):  # else the upstream's own answer
+                raise McpError(_unknown_name(str(uri))) from exc
+            raise
 
 
 class GatewayTool(Tool):
@@ -135,6 +150,10 @@ class GatewayTool(Tool):
     dispatch: SkipJsonSchema[Callable[[dict[str, Any]], Any]]
     history: SkipJsonSchema[Any]  # InvocationLog (Any: pydantic can't schema it)
     contract_checks: SkipJsonSchema[str] = "off"  # server.contract_checks
+    # The declared output schema, for the contract checks. Tool.output_schema
+    # is what tools/list shows.
+    result_schema: SkipJsonSchema[dict[str, Any] | None] = None
+    validates_arguments: SkipJsonSchema[bool] = True
     exception_level: SkipJsonSchema[str]  # server.exception_level
     # The upstream tool's `_meta`. Deliberately not Tool.meta: fastmcp acts on
     # keys in there (`fastmcp`, `ui`), and this is another server's data.
@@ -152,14 +171,13 @@ class GatewayTool(Tool):
         checks = self.contract_checks
         start = time.monotonic()
 
-        # Contract checks, uniform across target types. Input side: neither
-        # fastmcp nor the MCP SDK validates arguments against the input
-        # schema by default (fastmcp's strict_input_validation is False), so
-        # this is the only argument gate. `off` = faithful: the real gateway
-        # does not validate either side.
-        violation = _violation(arguments, self.parameters, "arguments") if checks != "off" else None
-        if violation is not None and checks == "error":
-            outcome = ToolOutcome(payload=_contract_error(violation), is_error=True)
+        # Like AWS, validate the arguments always. This is the only place that
+        # does: fastmcp's strict_input_validation is off by default. Results
+        # AWS never validates, so for them it is opt-in.
+        violation = None
+        invalid = argument_error(self.name, arguments, self.parameters) if self.validates_arguments else None
+        if invalid is not None:
+            outcome = ToolOutcome(payload=invalid, is_error=True, always_shown=True)
         else:
             try:
                 outcome = await self.dispatch(arguments)
@@ -168,8 +186,8 @@ class GatewayTool(Tool):
                 outcome = ToolOutcome(
                     payload={"errorMessage": str(exc), "errorType": type(exc).__name__}, is_error=True
                 )
-            if checks != "off" and violation is None and not outcome.is_error and self.output_schema is not None:
-                violation = _violation(outcome.payload, self.output_schema, "result")
+            if checks != "off" and not outcome.is_error and self.result_schema is not None:
+                violation = _violation(outcome.payload, self.result_schema, "result")
                 if violation is not None and checks == "error":
                     outcome = ToolOutcome(payload=_contract_error(violation), is_error=True, logs=outcome.logs)
 
@@ -192,10 +210,14 @@ class GatewayTool(Tool):
         )
         log.info("%s %s in %.0f ms", self.name, "ERROR" if outcome.is_error else "OK", duration_ms)
         if outcome.url_elicitation is not None:
-            raise _UrlElicitationError(outcome.url_elicitation)
+            # With the SDK's default message, not the upstream's: AWS also
+            # replaces it with a generic one (its wording is undocumented).
+            raise _ProtocolError(UrlElicitationRequiredError([outcome.url_elicitation]).error)
         if outcome.is_error and outcome.mcp_result is None:
             text = _error_text(outcome.payload)
             log.warning("%s failed: %s", self.name, text)
+            if outcome.always_shown:
+                return ToolResult(content=text, is_error=True)
             return _to_error_result(text, self.exception_level)
         # The MCP SDK's wire layer independently hard-errors on
         # output-schema violations -- but only when the result flows as a
@@ -211,7 +233,8 @@ class GatewayTool(Tool):
                 meta={**(res.meta or {}), **(meta or {})} or None,
                 is_error=res.isError,
             )
-        return _to_tool_result(outcome.payload, meta=meta)
+        # As on AWS, compact JSON text and no structured content.
+        return ToolResult(content=_to_json(outcome.payload), meta=meta)
 
 
 def _contract_error(violation: str) -> dict[str, str]:
@@ -238,7 +261,7 @@ def _make_gateway_tool(
     exception_level: ExceptionLevel,
 ) -> GatewayTool:
     kw: dict[str, Any] = {}
-    if td.output_schema is not None:
+    if td.output_schema is not None and target.shows_output_schema:
         kw["output_schema"] = td.output_schema
     return GatewayTool(
         name=full_name(target, td.name),
@@ -247,6 +270,8 @@ def _make_gateway_tool(
         dispatch=_make_dispatch(target, td.name),
         history=history,
         contract_checks=contract_checks,
+        result_schema=td.output_schema,
+        validates_arguments=target.validates_arguments,
         exception_level=exception_level,
         title=td.title,
         annotations=td.annotations,
@@ -435,7 +460,7 @@ def build_gateway(cfg: GatewayConfig, history: InvocationLog | None = None) -> t
     """
     # No inbound auth: this is a local dev tool. Front it externally if you
     # ever expose it (see SECURITY.md).
-    mcp = FastMCP(name=cfg.server.name)
+    mcp = GatewayServer(name=cfg.server.name)
     targets = build_targets(cfg)
     level = cfg.server.exception_level
     if history is None:

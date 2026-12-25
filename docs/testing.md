@@ -13,7 +13,7 @@ from pytest — no AWS, no fixtures to hand-roll.
 | Helper | What it does |
 |---|---|
 | `serve_gateway(config)` | context manager: runs the full gateway (uvicorn thread, ephemeral port) and yields a handle with `.url` (the MCP endpoint) and `.base_url` (server root, where `/-/sync` and `/-/invocations` also live). `config` is a `GatewayConfig`, an inline dict, or a path to a YAML file. Targets are closed cleanly on exit |
-| `call_tool(url, name, arguments=None)` | one-shot synchronous tool call; returns the payload (structured content, else joined text). Tool errors raise `fastmcp.exceptions.ToolError` |
+| `call_tool(url, name, arguments=None)` | one-shot synchronous tool call; returns the payload (structured content, else the text, parsed if it is JSON). Tool errors raise `fastmcp.exceptions.ToolError` |
 | `serve_asgi(app)` | context manager: serve any ASGI app on an ephemeral port; yields the base URL (the lower-level building block) |
 | `free_port()` | an OS-assigned free TCP port |
 
@@ -70,7 +70,7 @@ def test_mocked_invoice():
 
 def test_tool_errors_raise():
     with serve_gateway(CONFIG) as gw, pytest.raises(ToolError):
-        call_tool(gw.url, "demo___add", {"a": "not-a-number", "b": 2})  # handler TypeError
+        call_tool(gw.url, "demo___add", {"a": "not-a-number", "b": 2})  # refused: not a number
 ```
 
 Notes:
@@ -87,8 +87,8 @@ Notes:
 ## Catching schema drift
 
 Turn on [contract checks](configuration.md#server-serverconfig) in the test
-config to fail tests when a handler's arguments or results stop matching the
-declared schemas:
+config to fail tests when a handler's results stop matching the declared
+`outputSchema`:
 
 ```python
 CONFIG = {"server": {"contract_checks": "error"}, "targets": [...]}
@@ -96,4 +96,5 @@ CONFIG = {"server": {"contract_checks": "error"}, "targets": [...]}
 
 A violating call then returns a `ContractViolation` error (raised as
 `ToolError` by `call_tool`) instead of drifting silently. `warn` mode logs
-and flags the invocation record instead — visible in `lcgw tail`.
+and flags the invocation record instead — visible in `lcgw tail`. Arguments that
+do not match the `inputSchema` always fail, as on AWS.

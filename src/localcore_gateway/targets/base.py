@@ -67,6 +67,8 @@ class ToolOutcome:
 
     payload: Any
     is_error: bool = False
+    # The error text goes to the client as is, whatever `exception_level` says.
+    always_shown: bool = False
     logs: list[str] = field(default_factory=list)
     # The upstream's own result (success or isError), sent on verbatim.
     mcp_result: CallToolResult | None = None
@@ -82,6 +84,15 @@ class Target(abc.ABC):
     # already carry the `remoteTarget___name` form (re-prefixing would
     # double it). Resource URIs are always verbatim, never prefixed.
     prefix_tools: bool = True
+
+    # AWS checks arguments against the input schema before it calls a target.
+    # False: whatever is behind the target does that itself.
+    validates_arguments: bool = True
+
+    # Whether tools/list shows output schemas. AWS showed them for MCP servers
+    # only, and clients reject a result without structured content once they
+    # have seen a schema.
+    shows_output_schema: bool = False
 
     # AgentCore's `resourcePriority` analog: when several targets expose the
     # same resource URI, the lowest value wins. Only meaningful for targets

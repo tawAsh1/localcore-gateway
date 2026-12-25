@@ -19,7 +19,7 @@ MCP client / agent
    ▼
 FastMCP server  (no inbound auth — local dev tool)
    │  tools/list  → aggregated catalog: "<target>___<tool>"
-   │  tools/call  → GatewayTool.run(arguments)
+   │  tools/call  → GatewayTool.run(arguments): validates them, then
    ▼
 GatewayTool.dispatch  →  Target.call_tool(tool, arguments)
    ▼
@@ -44,7 +44,10 @@ return value  →  MCP tool result   (errors → MCP isError;
 | Tool naming `target___tool` | `gateway.NAME_SEP = "___"`, one MCP tool per `(target, tool)` |
 | Lambda target: args as event | `LambdaTarget.call_tool` passes `arguments` as the Lambda `event` |
 | `context.client_context.custom['bedrockAgentCoreToolName']` | injected by `LambdaTarget` (plus `bedrockAgentCoreGatewayId`, `bedrockAgentCoreTargetId`, …) |
-| Lambda return → tool result | `gateway._to_tool_result` (dict → structured content) |
+| Arguments validated against the input schema before the target is called | `validation.argument_error`, called by `GatewayTool.run`; off for `aws-gateway` targets (`Target.validates_arguments`) |
+| Lambda return → tool result: compact JSON text, or the MCP result the function returned | `lambda_target.lambda_outcome`, `GatewayTool.run` |
+| Malformed `tools/call` → HTTP 400; unknown names → JSON-RPC error `-32602` | `wire.RequestCheckMiddleware`; `gateway.GatewayServer` |
+| `outputSchema` in `tools/list` for MCP-server targets only | `Target.shows_output_schema` |
 | `toolSchema.inlinePayload` | each `ToolSpec.input_schema` in config |
 | `exceptionLevel`: detailed errors plus `_meta.debug` with `DEBUG`, else a generic message | `server.exception_level`, applied in `GatewayTool` / `GatewayPrompt` / `GatewayResource`, after history and log got the detail. Default `DEBUG`, unlike AWS's API; see [configuration.md](configuration.md#exception_level--error-detail-for-clients-exceptionlevel) |
 | Outbound IAM auth (`iamCredentialProvider`: `service`, `region`) for OpenAPI and MCP targets | `auth.type: sigv4`; signs with the local AWS credential chain or `auth.profile` instead of the gateway's service role |
@@ -81,6 +84,10 @@ describes the behavior; this is how it is built.
   what it returns, for layers that change headers between client and target.
 - **`propagation.Exchange`** holds what one call propagates. It is resolved
   from the allowlist in the caller's context, when the target is called.
+- **Header spelling**: ASGI servers lower-case header names, but AWS hands them
+  to a Lambda as the client spelled them. `HeaderNamesProtocol`, the uvicorn
+  protocol class used by `lcgw` and `localcore_gateway.testing`, notes the
+  original names in the ASGI scope.
 - **HTTP targets** apply it in a transport wrapped around httpx's own. httpx
   logs request URLs and puts them in exceptions; both happen above that
   layer, so propagated values reach neither the logs nor the invocation
@@ -102,6 +109,8 @@ describes the behavior; this is how it is built.
 |---|---|
 | `localcore_gateway.config` | YAML → validated pydantic models (`GatewayConfig`, …) |
 | `localcore_gateway.gateway` | builds the FastMCP server, `GatewayTool`, target aggregation |
+| `localcore_gateway.wire` | refuses malformed MCP POSTs with HTTP 400 before the MCP SDK sees them |
+| `localcore_gateway.validation` | argument validation with AWS's error texts |
 | `localcore_gateway.accept` | serves MCP POSTs whatever their `Accept` header (SSE, or buffered JSON) |
 | `localcore_gateway.request_context` | the client's HTTP request as targets see it, and the headers going back |
 | `localcore_gateway.propagation` | applies a target's `metadata_configuration` to one call; the httpx transport that adds the values and signs |
@@ -147,12 +156,12 @@ describes the behavior; this is how it is built.
   passthrough features gate their imports through
   `localcore_gateway.aws_deps` so a missing extra fails with the install
   command in the message.
-- **Contract checks are ours, opt-in, and uniform.** The real gateway
-  validates neither arguments nor results, so `server.contract_checks`
-  defaults to off. The MCP SDK's wire layer would independently hard-error
+- **Arguments are always validated, results only on request.** That is what the
+  real gateway was [measured to do](aws-observed-behavior.md), so
+  `server.contract_checks`, which covers results, defaults to off. The MCP SDK's wire layer would independently hard-error
   on output-schema violations; the gateway bypasses that (results are sent
   as full CallToolResults — viable because fastmcp is pinned `<3.5`) so the
-  default stays faithful and one switch controls both sides. Note the
+  default stays faithful and one switch controls the checks. Note the
   python MCP SDK's *client* also validates results on its own — that's the
   consuming agent's stack, out of the gateway's hands.
 

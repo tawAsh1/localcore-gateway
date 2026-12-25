@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import textwrap
 
 from localcore_gateway.config import LambdaFunctionConfig
@@ -75,4 +76,8 @@ async def test_soft_timeout(tmp_path):
     inv = NativeLambdaInvoker(cfg, code_roots=[str(tmp_path)])
     res = await inv.invoke({}, client_context={})
     assert res.errored
-    assert res.payload["errorType"] == "TimeoutError"
+    assert list(res.payload) == ["errorType", "errorMessage"]
+    assert res.payload["errorType"] == "Sandbox.Timedout"
+    assert re.fullmatch(
+        r"RequestId: [0-9a-f-]{36} Error: Task timed out after 0\.30 seconds", res.payload["errorMessage"]
+    )

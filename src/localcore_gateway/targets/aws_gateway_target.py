@@ -34,6 +34,11 @@ class AWSGatewayTarget(MCPTarget):
 
     _kind = "aws-gateway"
     prefix_tools = False  # remote names are already `remoteTarget___tool`
+    validates_arguments = False  # the deployed gateway does
+
+    @staticmethod
+    def _describe(operation: str, message: str) -> str:  # noqa: ARG004  # already the deployed gateway's wording
+        return message
 
     def _transport(self, *, keep_alive: bool = True) -> ClientTransport:  # noqa: ARG002  # http has no keep_alive
         cfg: Any = self._cfg  # AWSGatewayTargetConfig (duck-compatible with the base)

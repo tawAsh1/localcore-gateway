@@ -6,7 +6,7 @@ import httpx
 import pytest
 import yaml
 from fastmcp import Client, FastMCP
-from fastmcp.exceptions import ToolError
+from mcp.shared.exceptions import McpError
 
 from conftest import free_port as _free_port
 from conftest import serve_asgi as _serve
@@ -111,7 +111,7 @@ async def test_sync_reflects_upstream_changes(env):
         add = next(t for t in await c.list_tools() if t.name == "up___add")
         assert add.description == "now with a description"
         # The removed tool is gone from the registry entirely.
-        with pytest.raises(ToolError, match="temp"):
+        with pytest.raises(McpError, match="Unknown tool: up___temp"):
             await c.call_tool("up___temp", {})
 
 

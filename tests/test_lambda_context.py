@@ -42,7 +42,7 @@ async def test_client_context_is_agentcore_faithful(tmp_path):
     assert "bedrockAgentCoreTargetName" not in cc  # not a real AWS key
 
 
-async def test_output_schema_is_advertised(tmp_path):
+async def test_output_schema_is_not_advertised(tmp_path):
     out_schema = {
         "type": "object",
         "properties": {"custom": {"type": "object"}},
@@ -60,7 +60,7 @@ async def test_output_schema_is_advertised(tmp_path):
     try:
         async with Client(mcp) as c:
             tools = {t.name: t for t in await c.list_tools()}
-        assert tools["demo___probe"].outputSchema == out_schema
+        assert tools["demo___probe"].outputSchema is None  # as on AWS
     finally:
         for t in targets:
             await t.aclose()
