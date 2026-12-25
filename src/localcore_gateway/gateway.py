@@ -31,6 +31,7 @@ from fastmcp.prompts import Message, Prompt, PromptArgument, PromptResult
 from fastmcp.resources import Resource, ResourceContent, ResourceResult, ResourceTemplate
 from fastmcp.tools import Tool, ToolResult
 from pydantic.json_schema import SkipJsonSchema
+from referencing.exceptions import Unresolvable
 
 from localcore_gateway.config import GatewayConfig
 from localcore_gateway.history import InvocationLog
@@ -39,7 +40,7 @@ from localcore_gateway.targets.lambda_target import LambdaTarget
 
 log = logging.getLogger("lcgw")
 
-__all__ = ["NAME_SEP", "build_gateway", "build_targets", "sync_targets"]
+__all__ = ["NAME_SEP", "build_gateway", "build_targets", "full_name", "sync_targets"]
 
 ContractChecks = Literal["off", "warn", "error"]
 
@@ -65,6 +66,11 @@ def _violation(instance: Any, schema: dict[str, Any], what: str) -> str | None:
     except jsonschema.ValidationError as e:
         path = "/".join(str(p) for p in e.absolute_path)
         return f"{what}{'/' + path if path else ''}: {e.message}"
+    except jsonschema.SchemaError as e:
+        # The declared schema itself is broken: report it, don't crash the call.
+        return f"{what}: declared schema is invalid: {e.message}"
+    except Unresolvable as e:
+        return f"{what}: declared schema is invalid: unresolvable $ref ({e})"
     return None
 
 
@@ -139,7 +145,7 @@ def _make_dispatch(target: Target, tool_name: str):
     return dispatch
 
 
-def _full_name(target: Target, tool_name: str) -> str:
+def full_name(target: Target, tool_name: str) -> str:
     """The registered MCP tool name; verbatim for prefix_tools=False targets."""
     return f"{target.name}{NAME_SEP}{tool_name}" if target.prefix_tools else tool_name
 
@@ -154,7 +160,7 @@ def _make_gateway_tool(
     if td.output_schema is not None:
         kw["output_schema"] = td.output_schema
     return GatewayTool(
-        name=_full_name(target, td.name),
+        name=full_name(target, td.name),
         description=td.description,
         parameters=td.input_schema or {"type": "object"},
         dispatch=_make_dispatch(target, td.name),
@@ -230,7 +236,7 @@ def _make_resource_dispatch(target: Target):
 
 def _make_gateway_prompt(target: Target, pd: PromptDef) -> GatewayPrompt:
     return GatewayPrompt(
-        name=_full_name(target, pd.name),
+        name=full_name(target, pd.name),
         description=pd.description or None,
         arguments=[PromptArgument(**a) for a in pd.arguments],
         dispatch=_make_prompt_dispatch(target, pd.name),
@@ -350,7 +356,7 @@ def build_gateway(cfg: GatewayConfig, history: InvocationLog | None = None) -> t
     tool_count = 0
     for target in targets:
         for td in target.list_tools():
-            full = _full_name(target, td.name)
+            full = full_name(target, td.name)
             if full in owners:
                 raise ValueError(
                     f"tool name collision: {full!r} from target {target.name!r} "
@@ -360,7 +366,7 @@ def build_gateway(cfg: GatewayConfig, history: InvocationLog | None = None) -> t
             mcp.add_tool(_make_gateway_tool(target, td, history, cfg.server.contract_checks))
             tool_count += 1
         for pd in target.list_prompts():
-            full = _full_name(target, pd.name)
+            full = full_name(target, pd.name)
             if full in prompt_owners:
                 raise ValueError(
                     f"prompt name collision: {full!r} from target {target.name!r} "
@@ -432,29 +438,28 @@ async def _resync_target(  # one reconciliation pass, three catalogs
     p_added, p_removed, p_updated = _diff(old_prompts, new_prompts)
 
     # All collision checks BEFORE any registry mutation.
-    collisions = [n for n in added if _full_name(target, n) in taken]
+    collisions = [n for n in added if full_name(target, n) in taken]
     if collisions:
         # Registry left untouched. The target's own discovered set is now
         # ahead of it, so after resolving the collision (a config change on
         # the owning target) restart the gateway -- say so in the error.
         detail = ", ".join(
-            f"{_full_name(target, n)!r} (owned by target {taken[_full_name(target, n)]!r})" for n in collisions
+            f"{full_name(target, n)!r} (owned by target {taken[full_name(target, n)]!r})" for n in collisions
         )
         raise ValueError(f"tool name collision: {detail}; resolve it and restart the gateway")
-    p_collisions = [n for n in p_added if _full_name(target, n) in taken_prompts]
+    p_collisions = [n for n in p_added if full_name(target, n) in taken_prompts]
     if p_collisions:
         detail = ", ".join(
-            f"{_full_name(target, n)!r} (owned by target {taken_prompts[_full_name(target, n)]!r})"
-            for n in p_collisions
+            f"{full_name(target, n)!r} (owned by target {taken_prompts[full_name(target, n)]!r})" for n in p_collisions
         )
         raise ValueError(f"prompt name collision: {detail}; resolve it and restart the gateway")
 
     for n in removed + updated:
-        mcp.local_provider.remove_tool(_full_name(target, n))
+        mcp.local_provider.remove_tool(full_name(target, n))
     for n in updated + added:
         mcp.add_tool(_make_gateway_tool(target, new[n], history, contract_checks))
     for n in p_removed + p_updated:
-        mcp.local_provider.remove_prompt(_full_name(target, n))
+        mcp.local_provider.remove_prompt(full_name(target, n))
     for n in p_updated + p_added:
         mcp.add_prompt(_make_gateway_prompt(target, new_prompts[n]))
 
@@ -498,8 +503,8 @@ async def sync_targets(
     for target in targets:
         if only is not None and target.name != only:
             continue
-        taken = {_full_name(t, td.name): t.name for t in targets if t is not target for td in t.list_tools()}
-        taken_prompts = {_full_name(t, pd.name): t.name for t in targets if t is not target for pd in t.list_prompts()}
+        taken = {full_name(t, td.name): t.name for t in targets if t is not target for td in t.list_tools()}
+        taken_prompts = {full_name(t, pd.name): t.name for t in targets if t is not target for pd in t.list_prompts()}
         try:
             diff = await _resync_target(mcp, target, history, taken, taken_prompts, targets, contract_checks)
         except Exception as exc:  # noqa: BLE001  # per-target error, keep going

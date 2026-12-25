@@ -46,7 +46,7 @@ lcgw tools -c examples/config.yaml
 ```
 
 Output: a JSON array of `{name, description, inputSchema}`, with names already
-prefixed (`demo___add`, …).
+prefixed (`demo___add`, …; `aws-gateway` tools keep their remote names verbatim).
 
 ## `lcgw invoke`
 
@@ -57,7 +57,7 @@ lcgw invoke -c examples/config.yaml demo___add --data '{"a":2,"b":40}'
 lcgw invoke -c examples/config.yaml demo/add   --data '{"a":2,"b":40}'   # / also works
 ```
 
-- Selector: `target___tool` (or `target/tool`).
+- Selector: a tool name as printed by `lcgw tools` (`target___tool`), or `target/tool`.
 - `--data`: JSON object of tool arguments (default `{}`).
 - Prints captured Lambda logs to stderr and
   `{"isError": bool, "payload": ...}` to stdout.

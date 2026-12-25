@@ -69,7 +69,13 @@ class LambdaTarget(Target):
             "bedrockAgentCoreTargetId": self._cfg.name,
             "bedrockAgentCoreToolName": f"{self._cfg.name}{NAME_SEP}{tool_name}",
         }
-        result = await self._invoker.invoke(arguments, client_context=client_context)
+        try:
+            result = await self._invoker.invoke(arguments, client_context=client_context)
+        except Exception as exc:  # noqa: BLE001  # init failure / sam endpoint down -> tool error
+            return ToolOutcome(
+                payload={"errorMessage": str(exc), "errorType": type(exc).__name__},
+                is_error=True,
+            )
         return ToolOutcome(
             payload=result.payload,
             is_error=result.errored,

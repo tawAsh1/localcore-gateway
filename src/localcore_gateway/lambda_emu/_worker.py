@@ -15,7 +15,7 @@ target can use its own venv (its own deps + Python version).
 Protocol
 --------
 parent -> worker  ``{"op":"init","handler":..,"code_roots":[..]}``
-worker -> parent  ``{"ok":true}`` | ``{"ok":false,"error":{..}}``
+worker -> parent  ``{"ok":true,"output":str}`` | ``{"ok":false,"error":{..}}``
 parent -> worker  ``{"op":"invoke","event":..,"client_context":{..},"ctx":{..}}``
 worker -> parent  ``{"ok":bool,"payload":..,"function_error":str|None,
                      "output":str,"max_rss_mb":int}``
@@ -130,18 +130,43 @@ class _Context:
         return max(0, int(self._deadline_ms - time.time() * 1000.0))
 
 
-def _invoke(fn: Any, event: Any, ctx: _Context) -> dict[str, Any]:
-    buf = io.StringIO()
+class _Sink(io.BytesIO):
+    """In-memory stdout/stderr that still has a real fd (for faulthandler, subprocess, ...)."""
+
+    def fileno(self) -> int:
+        return 2
+
+
+class _Capture:
+    """Process-wide stdout/stderr capture.
+
+    Installed BEFORE the handler module is imported: anything that binds the
+    stream at import time (``logging.basicConfig()``, ``StreamHandler()``)
+    must hold the captured stream, not the raw one.
+    """
+
+    def __init__(self) -> None:
+        self._sink = _Sink()
+        self.stream = io.TextIOWrapper(self._sink, encoding="utf-8", errors="backslashreplace", write_through=True)
+
+    def take(self) -> str:
+        """Everything written since the last take()."""
+        data = self._sink.getvalue()
+        self._sink.seek(0)
+        self._sink.truncate()
+        return data.decode("utf-8", errors="replace")
+
+
+def _invoke(fn: Any, event: Any, ctx: _Context, capture: _Capture) -> dict[str, Any]:
     payload: Any
     function_error: str | None = None
     try:
-        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-            if inspect.iscoroutinefunction(fn):
-                import asyncio
+        if inspect.iscoroutinefunction(fn):
+            import asyncio
 
-                payload = asyncio.run(fn(event, ctx))
-            else:
-                payload = fn(event, ctx)
+            payload = asyncio.run(fn(event, ctx))
+        else:
+            payload = fn(event, ctx)
     except BaseException as exc:  # noqa: BLE001  # Lambda: any failure -> envelope
         function_error = "Unhandled"
         payload = {
@@ -149,12 +174,22 @@ def _invoke(fn: Any, event: Any, ctx: _Context) -> dict[str, Any]:
             "errorType": type(exc).__name__,
             "stackTrace": traceback.format_tb(exc.__traceback__),
         }
-        buf.write("".join(traceback.format_exception(exc)))
+        capture.stream.write("".join(traceback.format_exception(exc)))
+    else:
+        try:
+            json.dumps(payload, default=str)
+        except (TypeError, ValueError, RecursionError) as exc:  # non-str keys, circular refs
+            function_error = "Unhandled"
+            payload = {
+                "errorMessage": f"Unable to marshal response: {exc}",
+                "errorType": "Runtime.MarshalError",
+                "stackTrace": [],
+            }
     return {
         "ok": function_error is None,
         "payload": payload,
         "function_error": function_error,
-        "output": buf.getvalue(),
+        "output": capture.take(),
         "max_rss_mb": _max_rss_mb(),
     }
 
@@ -164,6 +199,7 @@ def main() -> None:
     ap.add_argument("--fd", type=int, required=True)
     fd = ap.parse_args().fd
     sock = socket.socket(fileno=fd)
+    capture = _Capture()
 
     init = _recv(sock)
     if init is None or init.get("op") != "init":
@@ -176,8 +212,9 @@ def main() -> None:
         for root in reversed(init["code_roots"]):
             if root not in sys.path:
                 sys.path.insert(0, root)
-        fn = _resolve_handler(init["handler"])
-        _send(sock, {"ok": True})
+        with contextlib.redirect_stdout(capture.stream), contextlib.redirect_stderr(capture.stream):
+            fn = _resolve_handler(init["handler"])
+        _send(sock, {"ok": True, "output": capture.take()})
     except BaseException as exc:  # noqa: BLE001  # report init failure, then exit
         _send(
             sock,
@@ -197,8 +234,10 @@ def main() -> None:
         if req is None or req.get("op") != "invoke":
             return
         ctx = _Context(req["ctx"])
+        with contextlib.redirect_stdout(capture.stream), contextlib.redirect_stderr(capture.stream):
+            resp = _invoke(fn, req["event"], ctx, capture)
         with contextlib.suppress(BrokenPipeError, ConnectionError):
-            _send(sock, _invoke(fn, req["event"], ctx))
+            _send(sock, resp)
 
 
 if __name__ == "__main__":
