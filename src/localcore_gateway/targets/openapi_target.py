@@ -100,7 +100,7 @@ def param_text(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else str(value)
 
 
-class _Spec:
+class Spec:
     """An OpenAPI document: references resolved, schemas in the form AWS shows them."""
 
     def __init__(self, document: dict[str, Any]) -> None:
@@ -175,7 +175,7 @@ class _Spec:
 class _Operation:
     """One operation: its tool schema, and the request for given arguments."""
 
-    def __init__(self, spec: _Spec, path: str, method: str, shared: list[Any], op: dict[str, Any]) -> None:
+    def __init__(self, spec: Spec, path: str, method: str, shared: list[Any], op: dict[str, Any]) -> None:
         self.name: str = op["operationId"]
         self.path, self.method = path, method.upper()
         self.description: str = op.get("description") or op.get("summary") or self.name
@@ -308,7 +308,7 @@ class OpenAPITarget(Target):
             base_url,
             signer=build_signer(cfg, "openapi"),
         )
-        spec = _Spec(gw.openapi_spec(cfg))
+        spec = Spec(gw.openapi_spec(cfg))
         self._ops: dict[str, _Operation] = {}
         missing: list[str] = []
         for path, node in (spec.document.get("paths") or {}).items():

@@ -14,7 +14,7 @@ _TOOL = {"name": "add", "description": "adds", "inputSchema": {"type": "object"}
 
 def _cfg(**overrides) -> GatewayConfig:
     raw = {
-        "server": {"name": "my-gateway", "supported_versions": ["2025-11-25"]},
+        "server": {"name": "my-gateway", "supported_versions": ["2025-11-25"], "stateless": False},
         "targets": [
             {
                 "type": "lambda",
@@ -61,7 +61,12 @@ def test_underscore_target_name_is_error():
     assert any("CreateGatewayTarget" in m and "underscores" in m for m in msgs)
 
 
-def test_empty_tool_description_is_error():
+def _lambda(*tools, **target):
+    lam = {"backend": "native", "handler": "h.handler"}
+    return {"type": "lambda", "name": "demo", "lambda": lam, "tools": list(tools), **target}
+
+
+def test_missing_tool_description_is_error():
     cfg = _cfg(
         targets=[
             {
@@ -73,6 +78,35 @@ def test_empty_tool_description_is_error():
         ]
     )
     assert any("description is required" in m for m in _messages(cfg, "ERROR"))
+
+
+def test_lambda_tools_aws_accepted_have_no_findings():
+    odd = {"a b!": {"type": "array"}, "x.y/z": {"type": "string"}}
+    schema = {"type": "object", "properties": odd, "required": ["unknown"]}
+    names = ["with space", "a!", "a.b", "a/b", "a___b", "x" * 130]
+    tools = [{"name": n, "description": "", "inputSchema": schema} for n in names]
+    assert preflight(_cfg(targets=[_lambda(*tools)])) == []
+
+
+def test_repeated_names_are_errors(tmp_path):
+    [finding] = preflight(_cfg(targets=[_lambda(_TOOL), _lambda(_TOOL)]))
+    assert (finding.severity, finding.location) == ("ERROR", "targets")
+    [finding] = preflight(_cfg(targets=[_lambda(_TOOL, _TOOL)]))
+    assert (finding.severity, finding.location) == ("ERROR", "targets[demo]")
+    assert finding.message.endswith("repeated: add")
+
+    (tmp_path / "tools.json").write_text(json.dumps([_TOOL]))
+    cfg = _cfg(targets=[_lambda(_TOOL, tool_schema_file="tools.json")])
+    cfg.source_dir = str(tmp_path)
+    assert preflight(cfg) == []  # an inline tool overrides one in the file
+
+
+def test_no_lambda_tools_is_error(tmp_path):
+    (tmp_path / "tools.json").write_text("[]")
+    cfg = _cfg(targets=[_lambda(tool_schema_file="tools.json")])
+    cfg.source_dir = str(tmp_path)
+    [finding] = preflight(cfg)
+    assert (finding.severity, finding.location) == ("ERROR", "targets[demo]")
 
 
 # --- WARN: default service quotas ---
@@ -443,9 +477,9 @@ def test_base_url_does_not_stand_in_for_servers():
     ("spec", "construct", "path"),
     [
         (
-            _op(requestBody=_json({"oneOf": []})),
+            _op(requestBody=_json(_obj(a={"oneOf": []}))),
             "oneOf",
-            "paths./x.post.requestBody.content.application/json; charset=utf-8.schema.oneOf",
+            "paths./x.post.requestBody.content.application/json; charset=utf-8.schema.properties.a.oneOf",
         ),
         (
             _spec(components={"schemas": {"P": _obj(a={"type": "array", "items": {"anyOf": []}})}}),
@@ -478,11 +512,47 @@ def test_base_url_does_not_stand_in_for_servers():
         (_spec(webhooks={"w": {}}), "webhooks", "webhooks"),
     ],
 )
-def test_unsupported_openapi_constructs_are_warn(spec, construct, path):
+def test_unsupported_openapi_constructs(spec, construct, path):
     [finding] = _openapi(spec)
-    assert (finding.severity, finding.location) == ("WARN", "targets[api].spec")
+    severity = "NOTICE" if construct in ("anyOf", "allOf", "callbacks") else "WARN"  # AWS accepted these
+    assert (finding.severity, finding.location) == (severity, "targets[api].spec")
     assert finding.message.startswith(construct)
     assert finding.message.endswith(f"-- at {path}")
+
+
+@pytest.mark.parametrize(
+    ("spec", "message"),
+    [
+        (_op(requestBody=_json({"oneOf": []})), "a request body whose schema is a `oneOf` is rejected -- at POST /x"),
+        (
+            _spec(
+                paths={"/x": {"post": {"operationId": "x", "requestBody": {"$ref": "#/components/requestBodies/B"}}}},
+                components={"requestBodies": {"B": _json({"$ref": "#/components/x"})}, "x": {"oneOf": []}},
+            ),
+            "a request body whose schema is a `oneOf` is rejected -- at POST /x",
+        ),
+        (_op(requestBody={"content": {"text/plain": {}}}), "others at POST /x (text/plain)"),
+        (_spec(paths={p: {"get": {"operationId": "same"}} for p in ("/a", "/b")}), "used more than once: same"),
+    ],
+)
+def test_openapi_operations_aws_refused_are_errors(spec, message):
+    [finding] = _openapi(spec)
+    assert (finding.severity, finding.location) == ("ERROR", "targets[api].spec")
+    assert finding.message.endswith(message)
+
+
+def test_allowlisted_header_of_the_spec_is_error():
+    spec = _op(parameters=[{"$ref": "#/components/parameters/H"}])
+    spec["components"] = {"parameters": {"H": {"name": "X-Tenant", "in": "header"}}}
+    [finding] = _openapi(spec, metadata_configuration={"allowed_request_headers": ["x-tenant"]})
+    assert (finding.severity, finding.location) == ("ERROR", "targets[api]")
+    assert "'x-tenant' is a parameter in the OpenAPI spec" in finding.message
+
+
+def test_array_request_body_is_warn():
+    [finding] = _openapi(_op(requestBody=_json({"type": "array", "items": {"type": "integer"}})))
+    assert (finding.severity, finding.location) == ("WARN", "targets[api].spec")
+    assert finding.message.endswith("at POST /x")
 
 
 def test_valid_openapi_spec_has_no_findings():
@@ -566,9 +636,15 @@ def test_url_mode_mcp_target_is_not_a_notice():
 
 
 def test_unset_supported_versions_is_a_notice():
-    [finding] = preflight(_cfg(server={}))
+    [finding] = preflight(_cfg(server={"stateless": False}))
     assert (finding.severity, finding.location) == ("NOTICE", "server.supported_versions")
     assert "2025-03-26 only" in finding.message
+
+
+def test_unset_stateless_is_a_notice():
+    [finding] = preflight(_cfg(server={"supported_versions": ["2025-11-25"]}))
+    assert (finding.severity, finding.location) == ("NOTICE", "server.stateless")
+    assert "enableResponseStreaming" in finding.message
 
 
 @pytest.mark.parametrize(("length", "errors"), [(0, 1), (1, 0), (2048, 0), (2049, 1)])
@@ -596,7 +672,7 @@ def test_cli_clean_config_exits_zero(tmp_path, capsys):
     path = _write(
         tmp_path,
         {
-            "server": {"supported_versions": ["2025-11-25"]},
+            "server": {"supported_versions": ["2025-11-25"], "stateless": False},
             "targets": [
                 {
                     "type": "lambda",
@@ -615,7 +691,7 @@ def test_cli_error_exits_one(tmp_path, capsys):
     path = _write(
         tmp_path,
         {
-            "server": {"supported_versions": ["2025-11-25"]},
+            "server": {"supported_versions": ["2025-11-25"], "stateless": False},
             "targets": [
                 {
                     "type": "lambda",

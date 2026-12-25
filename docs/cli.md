@@ -151,23 +151,26 @@ lcgw preflight -c gateway.yaml [--strict]
 | Severity | Meaning |
 |---|---|
 | `ERROR` | hard validation — the deploy **will** be rejected, or the target ends up `FAILED` |
-| `WARN` | over a service quota, or a construct AWS documents as unsupported without saying that the deploy is rejected |
-| `NOTICE` | local-only constructs, where there is nothing to deploy, and a default that differs from AWS's |
+| `WARN` | over a service quota, or a construct that may deploy but not work as it does here |
+| `NOTICE` | local-only constructs, where there is nothing to deploy, defaults that differ from AWS's, and constructs AWS documents as unsupported but accepted when measured |
 
 | Applies to | `ERROR` | `WARN` |
 |---|---|---|
-| gateway | name not matching `([0-9a-zA-Z][-]?){1,48}`; `instructions` empty or over 2048 characters | >100 targets |
+| gateway | name not matching `([0-9a-zA-Z][-]?){1,48}`; `instructions` empty or over 2048 characters; two targets of the same name | >100 targets |
 | every target | name not matching `([0-9a-zA-Z][-]?){1,100}` (underscores are NOT allowed, though they pass locally) | `timeout_sec` >900 s (the 15-minute invocation timeout, **not adjustable**); >10 names in a `metadata_configuration` list |
 | `interceptor_configurations` | | `timeout_sec` >900 s, Lambda's maximum |
-| `lambda` | empty tool description; tool schemas beyond AgentCore's [SchemaDefinition](#lambda-tool-schemas) | >1000 tools; tool names >256 chars; inline tool-schema payload >1 MB; a top-level schema type other than `object` |
+| `lambda` | no tools; two tools of the same name; a tool without `description` (it may be empty); tool schemas beyond AgentCore's [SchemaDefinition](#lambda-tool-schemas) | >1000 tools; tool names >256 chars; inline tool-schema payload >1 MB; a top-level schema type other than `object` |
 | `mcp` (`url` mode) | URL not matching `https://.*` | |
-| `openapi` | no `openapi` version (e.g. Swagger 2.0); an operation without `operationId`; no absolute `https://` URL in the spec's `servers` (`base_url` is a local override and does not count) | a version other than 3.0/3.1; only private server addresses; `oneOf`/`anyOf`/`allOf`, callbacks, links, webhooks, non-default parameter `style`/`explode`, media types other than JSON, XML and form data |
+| `openapi` | no `openapi` version (e.g. Swagger 2.0); an operation without `operationId`, or two with the same; a `oneOf` as the schema of a request body; request bodies other than JSON, XML and form data; an allowlisted request header that the spec defines; no absolute `https://` URL in the spec's `servers` (`base_url` is a local override and does not count) | a version other than 3.0/3.1; only private server addresses; `oneOf` elsewhere, links, webhooks, non-default parameter `style`/`explode`, response media types other than JSON, XML and form data; an array as request body, for which AWS advertises an unusable schema |
 | `smithy` | model over 10 MB or unreadable, service namespace not `com.amazonaws.*` | operations whose requests [differ on AWS](aws-observed-behavior.md#smithy-targets) |
 
 `NOTICE` marks `type: mock`, `type: aws-gateway`, and MCP targets in stdio
-`command` mode, and a missing `server.supported_versions`: a gateway created
-without it accepts protocol version 2025-03-26 only. It also marks a RESPONSE interceptor on a
-gateway that streams, which gets [no tool results to redact](configuration.md#streaming_mode--response-interceptors-and-sse). `mock` tools are still checked for descriptions and quotas,
+`command` mode. It also marks a missing `server.supported_versions` (a gateway
+created without it accepts protocol version 2025-03-26 only) and a missing
+[`server.stateless`](configuration.md#stateless--serving-mode) (a gateway has sessions and
+streaming only if they are configured), `anyOf`, `allOf` and callbacks in OpenAPI
+specs, and a RESPONSE interceptor on a gateway that streams, which usually gets
+[no tool results to redact](configuration.md#streaming_mode--response-interceptors-and-sse). `mock` tools are still checked for descriptions and quotas,
 but not against `SchemaDefinition`. Quotas other than the invocation timeout are adjustable
 defaults and may differ per account.
 

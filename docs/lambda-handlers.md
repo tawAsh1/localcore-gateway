@@ -103,7 +103,7 @@ get a different event, and no tool name in the client context:
   `headers` is there only with `pass_request_headers: true`.
 - `gatewayResponse` is `null` for REQUEST. Its `headers` are the session ID and
   the allowlisted response headers of targets.
-- **For a streamed tool result there is no `body`** (see
+- **For a streamed tool result there is usually no `body`** (see
   [`streaming_mode`](configuration.md#streaming_mode--response-interceptors-and-sse)).
 - `context.identity` in `gatewayRequest`, which AWS adds for IAM inbound auth, is
   never there: this gateway has no inbound auth.
@@ -122,7 +122,7 @@ The function returns:
 
 | | REQUEST | RESPONSE |
 |---|---|---|
-| `"mcp": {}` | the request goes on unchanged | **the response is lost**: the client gets `{}` (a stream goes on unchanged) |
+| `"mcp": {}` | the request goes on unchanged | **the response is lost**: the client gets `{}` (without a `body` in the event, a stream goes on unchanged) |
 | `transformedGatewayRequest` | replaces the body and adds headers; either can be left out. The usual checks then apply to the new request | ignored |
 | `transformedGatewayResponse` | is the answer, and the target is not called. A RESPONSE interceptor still runs on it. `statusCode` is required | replaces the response. Without `statusCode` the status stays; without `body` the client gets `{}` |
 

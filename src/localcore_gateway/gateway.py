@@ -472,7 +472,7 @@ def _resource_owner_map(targets: list[Target]) -> dict[str, tuple[Target, Resour
 
     AWS documents priority routing for shared resource URIs (not an error):
     the target with the lowest ``resourcePriority`` wins. Ties: first target
-    in config order wins (AWS's tie-break is undocumented) with a WARNING.
+    in config order wins (on AWS it was the older target, see docs/aws-observed-behavior.md) with a WARNING.
     """
     owners: dict[str, tuple[Target, ResourceDef]] = {}
     for target in targets:  # config order
@@ -483,7 +483,7 @@ def _resource_owner_map(targets: list[Target]) -> dict[str, tuple[Target, Resour
             elif target.resource_priority == current[0].resource_priority:
                 log.warning(
                     "resource %r exposed by targets %r and %r at equal resource_priority %d; "
-                    "serving %r (config order; AWS's tie-break is undocumented)",
+                    "serving %r (config order; on AWS it was the older target)",
                     rd.uri,
                     current[0].name,
                     target.name,

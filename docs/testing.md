@@ -86,7 +86,8 @@ Notes:
 
 - [Interceptors](configuration.md#interceptor_configurations-interceptorconfigurations)
   in the config run as in `lcgw serve`. `call_tool` accepts SSE, so with the
-  default `stateless: false` a RESPONSE interceptor gets no `body` for its calls.
+  default `stateless: false` a RESPONSE interceptor
+  gets no `body` for its calls, unless an MCP server sent something before the result.
   If the interceptor answers with an HTTP error, `call_tool` raises
   `httpx.HTTPStatusError`.
 - Interceptor runs are in `/-/invocations` too, as `REQUEST interceptor` and

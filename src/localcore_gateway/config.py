@@ -630,10 +630,10 @@ class ServerConfig(BaseModel):
     path: str = "/mcp"
     stateless: bool = Field(
         default=False,
-        description="false (default) = the modern gateway behavior (since May 2026): stateful MCP "
-        "sessions (Mcp-Session-Id) and SSE-streamed responses, which mid-call notifications and "
-        "elicitation/sampling passthrough need. true = the pre-May-2026 behavior: buffered JSON "
-        "responses, no sessions.",
+        description="false (default) = stateful MCP sessions (Mcp-Session-Id) and SSE-streamed responses, which "
+        "mid-call notifications and elicitation/sampling passthrough need: a gateway with `sessionConfiguration` "
+        "and `streamingConfiguration.enableResponseStreaming`. true = buffered JSON responses, no sessions: a "
+        "gateway created without them.",
     )
     history: int = Field(
         default=1000,
@@ -711,9 +711,10 @@ class InterceptorConfig(BaseModel):
     )
     streaming_mode: Literal["measured", "documented"] = Field(
         default="measured",
-        description="RESPONSE interception of SSE streams. measured (default) = what AWS was observed to do: the "
-        "function gets no body and cannot replace it, only the status code and headers. documented = what AWS "
-        "documents: it gets each event and can replace it. Local-only setting.",
+        description="RESPONSE interception of SSE streams. measured (default) = what AWS was observed to do: a run "
+        "without body for the first event, which can change the status code and headers only, and one with a "
+        "replaceable body for an answer after it. documented = what AWS documents: a run with a replaceable body "
+        "for each message. Local-only setting.",
     )
 
     # A typo here could switch off an authorization check.
@@ -817,24 +818,23 @@ class GatewayConfig(BaseModel):
         merged.update(tc.env)
         return merged or None
 
+    def tools_from_file(self, tc: LambdaTargetConfig) -> list[ToolSpec]:
+        """The tools in tool_schema_file; [] without one."""
+        if not tc.tool_schema_file:
+            return []
+        raw = json.loads(self._resolve(tc.tool_schema_file).read_text())
+        # Accept a list of tool specs OR a single tool spec dict.
+        if isinstance(raw, dict):
+            raw = [raw]
+        elif not isinstance(raw, list):
+            raise ValueError(  # noqa: TRY004  # like the rest of config validation
+                f"{tc.tool_schema_file}: expected a JSON list of tool specs or a single tool-spec object"
+            )
+        return [ToolSpec.model_validate(item) for item in raw]
+
     def effective_tools(self, tc: LambdaTargetConfig) -> list[ToolSpec]:
         """Tools from tool_schema_file (if any) then inline; inline wins."""
-        merged: dict[str, ToolSpec] = {}
-        if tc.tool_schema_file:
-            raw = json.loads(self._resolve(tc.tool_schema_file).read_text())
-            # Accept a list of tool specs OR a single tool spec dict.
-            if isinstance(raw, dict):
-                raw = [raw]
-            elif not isinstance(raw, list):
-                raise ValueError(
-                    f"{tc.tool_schema_file}: expected a JSON list of tool specs or a single tool-spec object"
-                )
-            for item in raw:
-                spec = ToolSpec.model_validate(item)
-                merged[spec.name] = spec
-        for spec in tc.tools:
-            merged[spec.name] = spec
-        return list(merged.values())
+        return list({spec.name: spec for spec in [*self.tools_from_file(tc), *tc.tools]}.values())
 
     def openapi_spec(self, tc: OpenAPITargetConfig) -> dict[str, Any]:
         """The OpenAPI spec dict (inline or loaded from spec_file; JSON/YAML)."""

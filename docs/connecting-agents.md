@@ -75,8 +75,8 @@ Most MCP clients accept a Streamable HTTP server entry:
 ## Raw HTTP: the `Accept` header
 
 MCP client libraries set `Accept` for you. If you send the HTTP requests
-yourself, `Accept` picks the form of the response to a POST, following
-[the AWS rule](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-mcp-streaming.html):
+yourself, `Accept` picks the form of the response to a POST, as on
+[a gateway with response streaming](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-mcp-streaming.html):
 
 | `Accept` on the POST | Response |
 |---|---|
@@ -84,9 +84,7 @@ yourself, `Accept` picks the form of the response to a POST, following
 | `application/json` | one JSON body once the call completes; progress and log events are dropped |
 | `*/*` (what `curl` and Python `requests` send by default), missing, or anything else | same as `application/json` |
 
-The last row is **inferred**: the AWS docs say a request that does not accept
-`text/event-stream` gets a single JSON response, but do not mention wildcards
-or a missing header explicitly.
+All rows were measured on AWS: `*/*`, a missing header and `text/html` get JSON.
 
 ```bash
 curl -si http://127.0.0.1:8080/mcp \
@@ -103,11 +101,11 @@ With `server.stateless: true` every response is a single JSON body, whatever
 server's request cannot reach the client, so the gateway refuses it at once
 with a JSON-RPC error ("... cannot reach the client: its request did not accept
 text/event-stream"). The tool can handle that error; otherwise the
-call returns a tool error (`isError: true`). The AWS docs do not say what the
-real gateway does in this case.
+call returns a tool error (`isError: true`). What the real gateway does in this
+case is neither documented nor measured.
 
 A GET on the endpoint (the server-to-client stream) only serves SSE and still
-requires `Accept: text/event-stream`.
+requires `Accept: text/event-stream`. AWS answers it with HTTP 400.
 
 ## Tool discovery
 

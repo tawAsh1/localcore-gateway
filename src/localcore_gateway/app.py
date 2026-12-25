@@ -88,7 +88,7 @@ def build_app(cfg: GatewayConfig) -> tuple[Any, Any, list[Any]]:
     # 2026) -- stateful MCP sessions (Mcp-Session-Id issued on initialize)
     # and SSE-streamed responses, so mid-call notifications and
     # elicitation/sampling passthrough can flow. `server.stateless: true`
-    # restores the pre-May-2026 behavior (buffered JSON, no sessions).
+    # is a gateway created without them: buffered JSON, no sessions.
     #
     # Like AWS, refuse malformed requests with HTTP 400 and serve any Accept
     # header, where the SDK alone answers 200 and 406.

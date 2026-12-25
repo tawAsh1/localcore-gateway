@@ -163,7 +163,7 @@ def build_interceptors(cfg: GatewayConfig, history: InvocationLog) -> dict[Inter
 
 
 class InterceptorMiddleware:
-    """Runs the interceptors around every MCP POST whose body is JSON."""
+    """Runs the interceptors around every MCP POST whose body is a JSON object."""
 
     def __init__(
         self,
@@ -206,7 +206,9 @@ class InterceptorMiddleware:
         try:
             body = json.loads(raw)
         except ValueError:
-            await self.app(scope, _replay(raw, receive), send)  # refused by the MCP SDK
+            body = None
+        if not isinstance(body, dict):  # also a batch or scalar: refused by the MCP SDK
+            await self.app(scope, _replay(raw, receive), send)
             return
         await _Exchange(self, scope, raw, body, send).run(receive)
 
@@ -223,13 +225,13 @@ def _replay(body: bytes, receive: Receive) -> Receive:
 class _Exchange:
     """One request and its response on their way through the interceptors."""
 
-    def __init__(self, mw: InterceptorMiddleware, scope: Scope, raw: bytes, body: Any, send: Send) -> None:
+    def __init__(self, mw: InterceptorMiddleware, scope: Scope, raw: bytes, body: dict[str, Any], send: Send) -> None:
         self._mw, self._scope, self._body, self._send = mw, scope, body, send
         client = request_metadata(scope)
         self._headers = {client.header_names.get(n, n): v for n, v in client.headers.items()}
         self._secrets = _credentials(client.headers)
         self._raw = raw
-        self._method = body.get("method") if isinstance(body, dict) else None  # as the gateway handles it
+        self._method = body.get("method")  # as the gateway handles it
 
         self._lock = anyio.Lock()  # an SSE response's events and pings come from different tasks
         self._start: Message | None = None  # held back: the interceptor may change it
@@ -336,8 +338,7 @@ class _Exchange:
         """The JSON-RPC answer to the client when an interceptor failed."""
         debug = self._mw.exception_level == "DEBUG"
         block = {"type": "text", "text": str(exc) if debug else GENERIC_ERROR}
-        request = self._body if isinstance(self._body, dict) else {}
-        request_id = request.get("id")
+        request_id = self._body.get("id")
         if isinstance(request_id, bool) or not isinstance(request_id, (str, int)):
             request_id = 0
         answer: dict[str, Any] = {"jsonrpc": "2.0", "id": request_id}
@@ -393,20 +394,27 @@ class _Exchange:
         if is_answer and not self._streaming and (self._method != "tools/call" or failed):
             await self._respond(self._start["status"], self._start_headers(), data)
             return
-        if "id" in event:
-            await self._intercept_event(event, data)
-        else:  # progress and log messages are not intercepted
+        if self._mw.interceptors["RESPONSE"].sees_stream_bodies:
+            # As documented: every message but notifications, with its body.
+            runs = with_body = "id" in event
+        else:
+            # As measured: the first event, whatever it is, without its body, and an answer after it with its body.
+            with_body = is_answer and self._streaming
+            runs = with_body or not self._streaming
+        if runs:
+            await self._intercept_event(event, data, with_body)
+        else:
             await self._send_event(data)
 
-    async def _intercept_event(self, event: dict[str, Any], data: bytes) -> None:
-        interceptor = self._mw.interceptors["RESPONSE"]
+    async def _intercept_event(self, event: dict[str, Any], data: bytes, with_body: bool) -> None:
+        documented = self._mw.interceptors["RESPONSE"].sees_stream_bodies
         status = self._start["status"]
         headers = self._start_headers()
         response: dict[str, Any] = {"isStreamingResponse": True}
-        if not self._saw_event:
+        if not (documented and self._saw_event):
             response |= {"headers": self._visible_headers(headers), "statusCode": status}
         self._saw_event = True
-        if interceptor.sees_stream_bodies:
+        if with_body:
             response["body"] = event
         try:
             output = await self._intercept("RESPONSE", response)
@@ -428,15 +436,22 @@ class _Exchange:
         elif new_status != status:
             log.warning("RESPONSE interceptor returned statusCode %s after the stream had started: ignored", new_status)
         body = transformed.get("body")
-        if body is not None:
-            if interceptor.sees_stream_bodies:
-                data = json.dumps(body).encode()
-            else:
+        if with_body:
+            if body is None and not documented:
                 log.warning(
-                    "RESPONSE interceptor returned a body for a streamed %s: ignored, as AWS was measured to do; the "
-                    "client gets the original (see `streaming_mode` in docs/configuration.md)",
+                    "RESPONSE interceptor returned no transformedGatewayResponse.body for a streamed %s: as on AWS, "
+                    "the client gets {} and the original answer is lost",
                     self._method,
                 )
+                body = {}
+            if body is not None:
+                data = json.dumps(body).encode()
+        elif body is not None:
+            log.warning(
+                "RESPONSE interceptor returned a body for the first event of a streamed %s: ignored, as AWS was "
+                "measured to do; the client gets the original (see `streaming_mode` in docs/configuration.md)",
+                self._method,
+            )
         await self._send_event(data)
 
     async def _send_event(self, data: bytes) -> None:
