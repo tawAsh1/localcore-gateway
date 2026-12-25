@@ -36,7 +36,7 @@ _SSE = "text/event-stream"
 _SESSION_ID = "mcp-session-id"
 
 # Response headers that describe the SSE stream, not the JSON body replacing it.
-_STREAM_HEADERS = ("content-type", "content-length", "connection", "x-accel-buffering")
+STREAM_HEADERS = ("content-type", "content-length", "connection", "x-accel-buffering")
 # Request headers that describe the client's body, not the refusal replacing it.
 _BODY_HEADERS = ("content-length", "transfer-encoding", "content-encoding", "expect")
 
@@ -172,7 +172,7 @@ class _BufferedExchange:
             status = 500
             body = _error_body("server-error", INTERNAL_ERROR, "Error processing request: No response received")
         headers = MutableHeaders(raw=list(start["headers"]))
-        for name in _STREAM_HEADERS:
+        for name in STREAM_HEADERS:
             del headers[name]
         headers["content-type"] = _JSON
         headers["content-length"] = str(len(body))

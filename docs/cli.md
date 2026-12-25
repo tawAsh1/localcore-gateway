@@ -26,7 +26,7 @@ lcgw serve -c examples/config.yaml [--host H] [--port P]
 ## `lcgw dev`
 
 Same as `serve`, with **hot reload**. Watches the config file's directory and
-every target's `code_root`; edits to handlers or config reload automatically
+the `code_root` of every Lambda target and interceptor; edits to handlers or config reload automatically
 (a cold start, in Lambda terms).
 
 ```bash
@@ -59,6 +59,8 @@ lcgw invoke -c examples/config.yaml demo/add   --data '{"a":2,"b":40}'   # / als
 
 - The arguments go to the tool as they are; only calls through the gateway
   validate them.
+- [Interceptors](configuration.md#interceptor_configurations-interceptorconfigurations)
+  do not run: they belong to the HTTP endpoint.
 - Selector: a tool name as printed by `lcgw tools` (`target___tool`), or `target/tool`.
 - `--data`: JSON object of tool arguments (default `{}`).
 - Prints captured Lambda logs to stderr and
@@ -89,7 +91,7 @@ lcgw sync -c examples/config.yaml [--target NAME]
 
 ## `lcgw tail`
 
-Stream invocations from a **running** gateway: one line per tool call (time,
+Stream invocations from a **running** gateway: one line per tool call or interceptor run (time,
 OK/ERROR, tool, duration, compact args/result preview), polling
 `GET /-/invocations` (~0.5 s) until Ctrl-C.
 
@@ -156,6 +158,7 @@ lcgw preflight -c gateway.yaml [--strict]
 |---|---|---|
 | gateway | name not matching `([0-9a-zA-Z][-]?){1,48}`; `instructions` empty or over 2048 characters | >100 targets |
 | every target | name not matching `([0-9a-zA-Z][-]?){1,100}` (underscores are NOT allowed, though they pass locally) | `timeout_sec` >900 s (the 15-minute invocation timeout, **not adjustable**); >10 names in a `metadata_configuration` list |
+| `interceptor_configurations` | | `timeout_sec` >900 s, Lambda's maximum |
 | `lambda` | empty tool description; tool schemas beyond AgentCore's [SchemaDefinition](#lambda-tool-schemas) | >1000 tools; tool names >256 chars; inline tool-schema payload >1 MB; a top-level schema type other than `object` |
 | `mcp` (`url` mode) | URL not matching `https://.*` | |
 | `openapi` | no `openapi` version (e.g. Swagger 2.0); an operation without `operationId`; no absolute `https://` URL in the spec's `servers` (`base_url` is a local override and does not count) | a version other than 3.0/3.1; only private server addresses; `oneOf`/`anyOf`/`allOf`, callbacks, links, webhooks, non-default parameter `style`/`explode`, media types other than JSON, XML and form data |
@@ -163,7 +166,8 @@ lcgw preflight -c gateway.yaml [--strict]
 
 `NOTICE` marks `type: mock`, `type: aws-gateway`, and MCP targets in stdio
 `command` mode, and a missing `server.supported_versions`: a gateway created
-without it accepts protocol version 2025-03-26 only. `mock` tools are still checked for descriptions and quotas,
+without it accepts protocol version 2025-03-26 only. It also marks a RESPONSE interceptor on a
+gateway that streams, which gets [no tool results to redact](configuration.md#streaming_mode--response-interceptors-and-sse). `mock` tools are still checked for descriptions and quotas,
 but not against `SchemaDefinition`. Quotas other than the invocation timeout are adjustable
 defaults and may differ per account.
 

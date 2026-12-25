@@ -53,7 +53,7 @@ ContractChecks = Literal["off", "warn", "error"]
 ExceptionLevel = Literal["DEBUG", "NONE"]
 
 # What AWS's clients get instead of the details unless `exceptionLevel` is DEBUG.
-_GENERIC_ERROR = "An internal error occurred. Please retry later."
+GENERIC_ERROR = "An internal error occurred. Please retry later."
 
 _BAD_CURSOR = (
     "Invalid parameters: The nextToken value that you provided is invalid or has expired. "
@@ -65,14 +65,14 @@ def _to_json(payload: Any) -> str:
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
 
 
-def _error_text(payload: Any) -> str:
+def error_text(payload: Any) -> str:
     return payload if isinstance(payload, str) else _to_json(payload)
 
 
 def _to_error_result(text: str, level: str) -> ToolResult:
     """A failure the gateway reports itself, in AWS's form for the exception level."""
     if level == "NONE":
-        return ToolResult(content=_GENERIC_ERROR, is_error=True)
+        return ToolResult(content=GENERIC_ERROR, is_error=True)
     return ToolResult(content=text, meta={"debug": {"type": "text", "text": text}}, is_error=True)
 
 
@@ -88,7 +88,7 @@ def _exception_level(what: str, level: str) -> Iterator[None]:
         if level != "NONE" or isinstance(exc, UpstreamError):
             raise
         log.warning("%s failed: %s: %s", what, type(exc).__name__, exc)
-        raise McpError(ErrorData(code=INTERNAL_ERROR, message=_GENERIC_ERROR)) from exc
+        raise McpError(ErrorData(code=INTERNAL_ERROR, message=GENERIC_ERROR)) from exc
 
 
 def _violation(instance: Any, schema: dict[str, Any], what: str) -> str | None:
@@ -251,7 +251,7 @@ class GatewayTool(Tool):
             # replaces it with a generic one (its wording is undocumented).
             raise _ProtocolError(UrlElicitationRequiredError([outcome.url_elicitation]).error)
         if outcome.is_error and outcome.mcp_result is None:
-            text = _error_text(outcome.payload)
+            text = error_text(outcome.payload)
             log.warning("%s failed: %s", self.name, text)
             if outcome.always_shown:
                 return ToolResult(content=text, is_error=True)

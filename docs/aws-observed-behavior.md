@@ -155,6 +155,73 @@ expire. Prompt and resource lists were not measured and are not paged.
   `localcore_gateway.testing`. Other ASGI servers lower-case header names, and
   then the spelling of the allowlist is used.
 
+## Interceptors
+
+- They run for `initialize`, notifications, `ping`, `tools/list`, `tools/call`,
+  unknown methods and tools, unsupported protocol versions and session errors.
+  They do not run for a body that is not valid JSON.
+- `gatewayResponse` is present and `null` for REQUEST. The documentation says it
+  is absent.
+- `gatewayResponse.headers` was `{}` for plain responses. It has `Mcp-Session-Id`
+  with sessions, and the target's allowlisted response headers.
+- A rewritten request is validated like any other. A changed method or tool name
+  takes effect.
+- Request headers returned by the interceptor reach the target if it allowlists
+  them. `Authorization` always does, and SigV4 signing did not replace it: the
+  upstream answered 403, signature mismatch.
+- A REQUEST interceptor's `transformedGatewayResponse` is returned with its
+  `statusCode`, after the RESPONSE interceptor ran on it. Without `statusCode`:
+  HTTP 500,
+  `InterceptorException - Received invalid response from interceptor: transformedGatewayResponse statusCode is null`.
+- RESPONSE: body and `statusCode` are replaced. Without `statusCode` the original
+  one stays. With `mcp: {}` or without a body the client gets the original status
+  and the body `{}`. A notification gets 202 and `{}`. Only allowlisted response
+  headers reach the client.
+- If the function raises, times out or is unavailable, the answer is HTTP 500
+  with an `isError` result: the function's error JSON, also in `_meta.debug`, or
+  the generic message with the exception level off. For notifications the `id`
+  is 0. If RESPONSE fails for `tools/list`, it is a JSON-RPC error `-32603`.
+- Returning null, a string, or a missing or wrong `interceptorOutputVersion`:
+  HTTP 500, `InterceptorException - Received invalid response from interceptor`.
+- A run of 40 seconds succeeded.
+
+**Streaming, against the documentation.** For a `tools/call` answered as
+`text/event-stream`, `gatewayResponse` had `headers`, `statusCode` and
+`isStreamingResponse: true`, but **no `body`**. A returned body was ignored and
+the client got the original event; a returned `statusCode` was applied. AWS
+documents that the event's body is passed and can be replaced. On the same
+gateway a failing Lambda, an unknown tool, `initialize` and `tools/list` were
+answered as `application/json`, with the body passed as usual. Only streams with
+a single event were measured.
+
+**Here:** the same. Not measured, so our reading:
+
+- Streams with several events: one run per message with a JSON-RPC `id`, as
+  documented; headers and status code with the first one only; no `body` in any
+  of them. If a run fails once the stream has started, the failure is sent as the
+  answer to the request, and the stream ends.
+- On streams, a returned header is applied like the status code, and `mcp: {}`
+  passes the event on.
+- Methods other than `tools/call`, and `isError` results of MCP servers, are
+  answered as JSON when there is a RESPONSE interceptor, unless something was
+  streamed before the answer. Without one, SSE is used for them as before.
+- A keep-alive ping before the first event is dropped, because sending it would
+  settle the status code.
+- `gatewayRequest` in the RESPONSE input is the client's request, not the one a
+  REQUEST interceptor made of it. AWS documents it as "the original request".
+- After a REQUEST interceptor failed, the RESPONSE interceptor does not run.
+- An output without `mcp`, or with a `statusCode` outside 200-599, is invalid.
+  An invalid output is hidden like other failures when the exception level is off.
+- RESPONSE returning a `statusCode` but no body: that status, with `{}`.
+- Returned request headers go to targets only. They do not change how the gateway
+  itself reads the request, such as its session or protocol version.
+- An interceptor's `Authorization` reaches Lambda targets in the client context
+  with the other propagated headers.
+- For SigV4 targets the request goes out unsigned. AWS may have added its other
+  signature headers.
+- A returned response header is accepted if any target allowlists it.
+- GET and DELETE requests do not run interceptors.
+
 ## Creating targets
 
 - Allowlisting `Cookie` or `X-Amzn-*` headers is rejected

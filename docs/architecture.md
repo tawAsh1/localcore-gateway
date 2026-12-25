@@ -17,6 +17,8 @@ AgentCore-compat layer on top.
 MCP client / agent
    │  MCP Streamable HTTP  (POST /mcp, JSON-RPC)
    ▼
+interceptors (if configured): REQUEST before, RESPONSE after everything below
+   ▼
 FastMCP server  (no inbound auth — local dev tool)
    │  tools/list  → aggregated catalog: "<target>___<tool>"
    │  tools/call  → GatewayTool.run(arguments): validates them, then
@@ -53,6 +55,7 @@ return value  →  MCP tool result   (errors → MCP isError;
 | `toolSchema.inlinePayload` | each `ToolSpec.input_schema` in config |
 | `exceptionLevel`: detailed errors plus `_meta.debug` with `DEBUG`, else a generic message | `server.exception_level`, applied in `GatewayTool` / `GatewayPrompt` / `GatewayResource`, after history and log got the detail. Default `DEBUG`, unlike AWS's API; see [configuration.md](configuration.md#exception_level--error-detail-for-clients-exceptionlevel) |
 | Outbound IAM auth (`iamCredentialProvider`: `service`, `region`) for OpenAPI and MCP targets | `auth.type: sigv4`; signs with the local AWS credential chain or `auth.profile` instead of the gateway's service role |
+| `interceptorConfigurations`: REQUEST and RESPONSE Lambda functions around every MCP request | `interceptors.InterceptorMiddleware`; see [Interceptors](#interceptors) |
 | Inbound authorizer (OAuth/JWT \| IAM) | **not implemented** — no inbound auth (local dev tool) |
 | `x_amz_bedrock_agentcore_search` | **not implemented** (intentionally omitted) |
 | `SynchronizeGatewayTargets` (`PUT /gateways/{id}/synchronize`, 202 + async) | `POST /-/sync` / `lcgw sync` — **synchronous**, returns the per-target diff directly |
@@ -105,12 +108,33 @@ describes the behavior; this is how it is built.
   first body chunk, because an SSE response otherwise starts before the tool
   runs. It is only installed when a target allowlists response headers.
 
+## Interceptors
+
+[configuration.md](configuration.md#interceptor_configurations-interceptorconfigurations)
+describes the behavior; this is how it is built.
+
+- **`InterceptorMiddleware`** is the outermost layer, so interceptors see requests
+  before `RequestCheckMiddleware` refuses any, and responses in the form the
+  client gets. It is only installed when an interceptor is configured.
+- **Without a RESPONSE interceptor** the response is not touched, so streams and
+  elicitation work as usual. With one, the start of the response is held back
+  until the interceptor has run, since it can change the status code.
+- **Headers for targets** are noted in the ASGI scope, where `current_request()`
+  finds them. The MCP SDK runs tools in the session's task, so a context variable
+  set in the middleware would not arrive, or be another request's.
+- **`Authorization`** is a field of its own in `RequestMetadata` and `Exchange`,
+  so the client's own value, which is never forwarded, cannot be mistaken for the
+  interceptor's.
+- **Shutdown**: the middleware closes its functions on the ASGI lifespan's
+  shutdown, under `lcgw serve`, `lcgw dev` and `localcore_gateway.testing` alike.
+
 ## Component map
 
 | Module | Responsibility |
 |---|---|
 | `localcore_gateway.config` | YAML → validated pydantic models (`GatewayConfig`, …) |
 | `localcore_gateway.gateway` | builds the FastMCP server, `GatewayTool`, target aggregation |
+| `localcore_gateway.interceptors` | runs REQUEST and RESPONSE interceptors around the MCP endpoint |
 | `localcore_gateway.wire` | refuses malformed MCP requests and unsupported protocol versions with HTTP 400 before the MCP SDK sees them |
 | `localcore_gateway.validation` | argument validation with AWS's error texts |
 | `localcore_gateway.accept` | serves MCP POSTs whatever their `Accept` header (SSE, or buffered JSON) |
@@ -201,8 +225,9 @@ describes the behavior; this is how it is built.
   and `resources/read` passthroughs are not recorded.
 - Propagated values are sent with `tools/call`, `prompts/get` and
   `resources/read`, not with the `initialize` of the shared upstream session.
-  Interceptors are not implemented, so nothing can supply an `Authorization`
-  header for a target.
+  This includes an `Authorization` header from an interceptor.
+- Interceptors: no `context.identity` (there is no inbound auth), and one run at
+  a time per function with the `native` backend.
 - Sessions are the MCP SDK's in-memory ones: no per-user scoping and no
   1-hour timeout emulation (AWS scopes sessions per authenticated user).
   URL-mode `elicitation/create` passthrough is unsupported (the `-32042`

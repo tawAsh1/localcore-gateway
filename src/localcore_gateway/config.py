@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from datetime import date
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -671,13 +671,89 @@ class ServerConfig(BaseModel):
     )
 
 
+InterceptionPoint = Literal["REQUEST", "RESPONSE"]
+
+_HTTP_ONLY = "applies to HTTP and inference targets only, which this gateway does not have"
+
+
+class InterceptorInputConfig(BaseModel):
+    """What an interceptor gets to see (AgentCore ``inputConfiguration``)."""
+
+    pass_request_headers: bool = Field(
+        description="Include the client's request headers, credentials among them, in the interceptor's input. "
+        "Required here, as on AWS; without `input_configuration` it is false.",
+    )
+
+    model_config = {"extra": "forbid"}
+
+    @model_validator(mode="before")
+    @classmethod
+    def _explain_http_only(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "payload_filter" in data:
+            raise ValueError(f"`payload_filter` {_HTTP_ONLY}")
+        return data
+
+
+class InterceptorConfig(BaseModel):
+    """A Lambda function that sees, and can change, every MCP request or response."""
+
+    interception_points: list[InterceptionPoint] = Field(
+        min_length=1,
+        max_length=2,
+        description="When the function runs: REQUEST = before the gateway handles a request, "
+        "RESPONSE = before the client gets the answer. One function can do both.",
+    )
+    lambda_: LambdaFunctionConfig = Field(alias="lambda", description="The function, configured like that of a target.")
+    input_configuration: InterceptorInputConfig = Field(
+        default_factory=lambda: InterceptorInputConfig(pass_request_headers=False),
+        description="What the function gets to see (AgentCore `inputConfiguration`).",
+    )
+    streaming_mode: Literal["measured", "documented"] = Field(
+        default="measured",
+        description="RESPONSE interception of SSE streams. measured (default) = what AWS was observed to do: the "
+        "function gets no body and cannot replace it, only the status code and headers. documented = what AWS "
+        "documents: it gets each event and can replace it. Local-only setting.",
+    )
+
+    # A typo here could switch off an authorization check.
+    model_config = {"extra": "forbid", "populate_by_name": True}
+
+    @model_validator(mode="before")
+    @classmethod
+    def _explain_http_only(cls, data: Any) -> Any:
+        for name in ("response_interception_mode", "response_streaming_configuration"):
+            if isinstance(data, dict) and name in data:
+                raise ValueError(f"`{name}` {_HTTP_ONLY}")
+        return data
+
+
 class GatewayConfig(BaseModel):
     server: ServerConfig = Field(default_factory=ServerConfig)
+    interceptor_configurations: list[InterceptorConfig] = Field(
+        default_factory=list,
+        max_length=2,
+        description="Lambda functions run on every MCP request and/or response (AgentCore "
+        "`interceptorConfigurations`); at most one per interception point.",
+    )
     targets: list[TargetConfig] = Field(default_factory=list)
 
     # Set by the loader; the directory of the config file. SkipJsonSchema:
     # loader-internal, kept out of `lcgw schema` (it's not a YAML surface).
     source_dir: SkipJsonSchema[str | None] = None
+
+    @field_validator("interceptor_configurations")
+    @classmethod
+    def _check_interception_points(cls, interceptors: list[InterceptorConfig]) -> list[InterceptorConfig]:
+        points = [p for i in interceptors for p in i.interception_points]
+        for point in set(points):
+            if points.count(point) > 1:
+                raise ValueError(f"more than one interceptor for {point}: only one per interception point is allowed")
+        return interceptors
+
+    def lambda_functions(self) -> Iterator[LambdaFunctionConfig]:
+        """Every function the gateway runs: those of Lambda targets and of interceptors."""
+        yield from (t.lambda_ for t in self.targets if t.type == "lambda")
+        yield from (i.lambda_ for i in self.interceptor_configurations)
 
     def _resolve(self, rel: str) -> Path:
         """Resolve a path relative to the config file's directory."""

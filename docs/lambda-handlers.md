@@ -72,6 +72,78 @@ Outside HTTP (`lcgw invoke`) there is no request, so the fields are absent.
 The gateway keeps the values out of its own logs and history, but whatever the
 handler prints or returns is recorded as usual.
 
+## Interceptor functions
+
+Functions listed under
+[`interceptor_configurations`](configuration.md#interceptor_configurations-interceptorconfigurations)
+get a different event, and no tool name in the client context:
+
+```json
+{
+  "interceptorInputVersion": "1.0",
+  "mcp": {
+    "rawGatewayRequest": { "body": "{\"jsonrpc\": ...}" },
+    "gatewayRequest": {
+      "path": "/mcp",
+      "httpMethod": "POST",
+      "headers": { "Authorization": "Bearer ..." },
+      "body": { "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {} }
+    },
+    "gatewayResponse": {
+      "headers": { "Mcp-Session-Id": "..." },
+      "body": { "jsonrpc": "2.0", "id": 1, "result": {} },
+      "statusCode": 200,
+      "isStreamingResponse": false
+    }
+  }
+}
+```
+
+- `gatewayRequest` is what the client sent, for both interception points.
+  `headers` is there only with `pass_request_headers: true`.
+- `gatewayResponse` is `null` for REQUEST. Its `headers` are the session ID and
+  the allowlisted response headers of targets.
+- **For a streamed tool result there is no `body`** (see
+  [`streaming_mode`](configuration.md#streaming_mode--response-interceptors-and-sse)).
+- `context.identity` in `gatewayRequest`, which AWS adds for IAM inbound auth, is
+  never there: this gateway has no inbound auth.
+
+The function returns:
+
+```python
+{
+    "interceptorOutputVersion": "1.0",
+    "mcp": {
+        "transformedGatewayRequest": {"headers": {...}, "body": {...}},             # REQUEST only
+        "transformedGatewayResponse": {"statusCode": 403, "headers": {...}, "body": {...}},
+    },
+}
+```
+
+| | REQUEST | RESPONSE |
+|---|---|---|
+| `"mcp": {}` | the request goes on unchanged | **the response is lost**: the client gets `{}` (a stream goes on unchanged) |
+| `transformedGatewayRequest` | replaces the body and adds headers; either can be left out. The usual checks then apply to the new request | ignored |
+| `transformedGatewayResponse` | is the answer, and the target is not called. A RESPONSE interceptor still runs on it. `statusCode` is required | replaces the response. Without `statusCode` the status stays; without `body` the client gets `{}` |
+
+To pass a response on, return its body:
+
+```python
+def handler(event, context):
+    response = event["mcp"]["gatewayResponse"]
+    if response is None or "body" not in response:  # REQUEST, or a stream
+        return {"interceptorOutputVersion": "1.0", "mcp": {}}
+    return {
+        "interceptorOutputVersion": "1.0",
+        "mcp": {"transformedGatewayResponse": {"body": response["body"]}},
+    }
+```
+
+Response headers reach the client only if a target lists them in
+`allowed_response_headers`; a WARNING names the others.
+[`examples/interceptor_handlers.py`](../examples/interceptor_handlers.py) has an
+authorization check and a redaction.
+
 ## One Lambda, many tools
 
 A single Lambda target backs every tool listed under its `tools:`. The handler

@@ -39,6 +39,10 @@ AgentCore Gateway には公式のローカルエミュレータがありませ�
   Streamable HTTP が AgentCore に忠実なモードで、ローカル専用の便宜機能として stdio の `command` モードもあります(AWS 側に対応物なし)。
 - **ヘッダーとクエリパラメーターの伝播**:ターゲットへ渡すクライアントのリクエストヘッダーとクエリパラメーター、クライアントへ返すレスポンスヘッダーを、ターゲットごとの許可リストで指定します(AgentCore の `metadataConfiguration` に相当)。
   デフォルトでは何も転送しません。
+- **インターセプター**:すべてのリクエストとレスポンスの前後で Lambda 関数を実行します(AgentCore の `interceptorConfigurations` に相当)。
+  認可のチェック、リクエストの書き換え、ターゲットへ渡すヘッダーの追加、レスポンスのマスキングに使えます。
+  AWS の文書と本物のゲートウェイの挙動が食い違う箇所は、実際の挙動に合わせています。
+  特に[ストリーミングされた結果](docs/configuration.md#streaming_mode--response-interceptors-and-sse)の扱いに注意してください。
 - **プロトコルバージョンとページング**:`server.supported_versions`(AgentCore の `supportedVersions` に相当)で、クライアントが使える MCP のバージョンを制限できます。`tools/list` は AWS と同じく 30 件ごとに分割して返します。
 - **エラーの詳細度**:`server.exception_level`(AgentCore の `exceptionLevel` に相当)で、詳細なエラーと `_meta.debug` を返すか、デバッグ無効時の AWS と同じ汎用メッセージを返すかを選べます。
   AWS の API と違い、デフォルトは `DEBUG` です。
@@ -185,8 +189,7 @@ lambda:
   Lambda の同時実行環境スケーリングは模していません。
 - `sam` の呼び出しごとのログは `sam local` のコンソールに出ます(Invoke API の外側です)。
 - AgentCore 組み込みのセマンティックツール検索(`x_amz_bedrock_agentcore_search`)は未実装です(意図的な省略)。
-- ゲートウェイインターセプターは未実装です。
-  そのため、ターゲットへ送る `Authorization` ヘッダーは設定済みのアウトバウンド認証からのみ付与されます。
+- インバウンド認証がないため、インターセプターに呼び出し元の ID(`context.identity`)は渡りません。
 - 本物のターゲット種別 4 つ(Lambda、OpenAPI、Smithy、MCP パススルー)をすべて実装済みです(加えてローカル専用の AWS ゲートウェイパススルーとモックターゲット)。
   Smithy はローカルでは任意の restJson1 モデルを受け付け(AWS はカスタムモデルを AWS サービスに制限)、エンドポイントルールセット未実装のため `base_url` が必須です。
   アウトバウンド認証(OpenAPI と MCP パススルー共通)は静的 API キー(ヘッダーまたはクエリ)、ベアラートークン、SigV4 をカバーします。

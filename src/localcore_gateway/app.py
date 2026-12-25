@@ -33,6 +33,7 @@ from localcore_gateway.accept import AcceptCompatMiddleware
 from localcore_gateway.config import GatewayConfig, load_config
 from localcore_gateway.gateway import build_gateway, sync_targets
 from localcore_gateway.history import InvocationLog
+from localcore_gateway.interceptors import InterceptorMiddleware, build_interceptors
 from localcore_gateway.request_context import ResponseHeadersMiddleware
 from localcore_gateway.wire import RequestCheckMiddleware
 
@@ -96,8 +97,23 @@ def build_app(cfg: GatewayConfig) -> tuple[Any, Any, list[Any]]:
         Middleware(AcceptCompatMiddleware, path=cfg.server.path),
     ]
     # Only when needed, since it holds back the start of SSE responses.
-    if any(t.type != "mock" and t.metadata_configuration.allowed_response_headers for t in cfg.targets):
+    response_headers = [
+        name for t in cfg.targets if t.type != "mock" for name in t.metadata_configuration.allowed_response_headers
+    ]
+    if response_headers:
         middleware.insert(0, Middleware(ResponseHeadersMiddleware, path=cfg.server.path))
+    # Outermost: interceptors see requests before any check, and responses as the client would get them.
+    if cfg.interceptor_configurations:
+        middleware.insert(
+            0,
+            Middleware(
+                InterceptorMiddleware,
+                path=cfg.server.path,
+                interceptors=build_interceptors(cfg, history),
+                response_headers=response_headers,
+                exception_level=cfg.server.exception_level,
+            ),
+        )
     logging.getLogger("uvicorn.access").addFilter(_hide_query)
     app = mcp.http_app(
         path=cfg.server.path,

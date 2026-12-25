@@ -25,6 +25,7 @@ from uvicorn.protocols.http.httptools_impl import HttpToolsProtocol
 
 _SCOPE_KEY = "localcore_gateway.response_headers"
 _NAMES_KEY = "localcore_gateway.header_names"
+_INTERCEPTED_KEY = "localcore_gateway.intercepted_headers"
 
 # For uvicorn's `http` option. A string: the `lcgw dev` reloader pickles it.
 HTTP_PROTOCOL = f"{__name__}:HeaderNamesProtocol"
@@ -58,24 +59,45 @@ class RequestMetadata:
     headers: Mapping[str, str] = field(default_factory=dict, repr=False)  # lower-case names
     # Lower-case name -> the client's spelling, where the server recorded it.
     header_names: Mapping[str, str] = field(default_factory=dict)
+    # Only from a REQUEST interceptor. The client's own is in `headers` and never forwarded.
+    authorization: str | None = field(default=None, repr=False)
     query: tuple[tuple[str, str], ...] = field(default=(), repr=False)  # decoded, in order
     # None when nothing listens for them (no target returns response headers).
     response_headers: ResponseHeaders | None = field(default=None, repr=False)
 
 
-def _from_http(request: Request) -> RequestMetadata:
+def with_intercepted_headers(scope: Scope, headers: Mapping[str, str]) -> Scope:
+    """A copy of the ASGI ``scope`` whose targets see these headers on top of the client's.
+
+    In the scope, not a context variable: the MCP SDK runs tools in the
+    session's task, which only the request itself reaches.
+    """
+    return {**scope, _INTERCEPTED_KEY: headers}
+
+
+def request_metadata(scope: Scope) -> RequestMetadata:
+    """The metadata of an HTTP request, with the headers a REQUEST interceptor set."""
+    request = Request(scope)
     headers: dict[str, str] = {}
+    names = dict(scope.get(_NAMES_KEY, {}))
+    authorization = None
     for name, value in request.headers.items():
         # AgentCore drops client headers with an underscore in the name:
         # many servers cannot tell `x_tenant` from `x-tenant`.
         if "_" not in name:
             headers.setdefault(name, value)  # as on AWS, the first of several wins
-    query = request.scope.get("query_string", b"").decode("latin-1")
+    for name, value in scope.get(_INTERCEPTED_KEY, {}).items():
+        headers[name.lower()] = value
+        names[name.lower()] = name
+        if name.lower() == "authorization":
+            authorization = value
+    query = scope.get("query_string", b"").decode("latin-1")
     return RequestMetadata(
         headers=headers,
-        header_names=request.scope.get(_NAMES_KEY, {}),
+        header_names=names,
+        authorization=authorization,
         query=tuple(parse_qsl(query, keep_blank_values=True)),
-        response_headers=request.scope.get(_SCOPE_KEY),
+        response_headers=scope.get(_SCOPE_KEY),
     )
 
 
@@ -90,7 +112,7 @@ def current_request() -> RequestMetadata | None:
     # opened the session, i.e. to somebody's older headers.
     context = request_ctx.get(None)
     request: Any = context.request if context is not None else None
-    return _from_http(request) if isinstance(request, Request) else None
+    return request_metadata(request.scope) if isinstance(request, Request) else None
 
 
 @contextlib.contextmanager

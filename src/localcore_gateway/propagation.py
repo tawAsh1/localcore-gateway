@@ -34,7 +34,7 @@ _MAX_VALUE_LENGTH = 4096
 MCP_CONNECTION_HEADERS = frozenset({"mcp-session-id", "mcp-protocol-version", "last-event-id"})
 
 
-def _invalid(value: str) -> str | None:
+def invalid_header_value(value: str) -> str | None:
     """Why AgentCore does not allow this header value, or None."""
     if len(value) > _MAX_VALUE_LENGTH:
         return "is longer than 4 KB"
@@ -51,6 +51,8 @@ class Exchange:
         self._response_names = [n for n in cfg.allowed_response_headers if n.lower() not in MCP_CONNECTION_HEADERS]
         self._token: Token[Exchange | None] | None = None
         self.headers: dict[str, str] = {}  # names as the client spelled them
+        # From a REQUEST interceptor. Needs no allowlisting, and replaces the target's own auth.
+        self.authorization: str | None = None
         self.query: list[tuple[str, str]] = []
 
         request = current_request()
@@ -61,6 +63,9 @@ class Exchange:
             value = request.headers.get(name.lower())
             if value is not None and self._valid(name, value, "request"):
                 self.headers[request.header_names.get(name.lower(), name)] = value
+        value = request.authorization
+        if value is not None and self._valid("Authorization", value, "request"):
+            self.authorization = value
         # Of parameters that differ only in case or not at all, the first wins.
         allowed = {n.lower() for n in cfg.allowed_query_parameters}
         for name, value in request.query:
@@ -69,15 +74,18 @@ class Exchange:
                 self.query.append((name, value))
 
     def _valid(self, name: str, value: str, kind: str) -> bool:
-        reason = _invalid(value)
+        reason = invalid_header_value(value)
         if reason is not None:
             log.warning("target %r: %s header %r not propagated: its value %s", self._target, kind, name, reason)
         return reason is None
 
     def client_context(self, encoding: str) -> dict[str, Any]:
         """The Lambda ``client_context.custom`` entries; only the non-empty ones."""
+        headers = self.headers
+        if self.authorization is not None:
+            headers = {**headers, "Authorization": self.authorization}
         fields = {
-            "bedrockAgentCorePropagatedHeaders": self.headers,
+            "bedrockAgentCorePropagatedHeaders": headers,
             "bedrockAgentCorePropagatedQueryParameters": dict(self.query),
         }
         return {
@@ -90,12 +98,14 @@ class Exchange:
         """A copy of ``request`` with the propagated values added.
 
         What the request already has (arguments, static headers, outbound
-        auth) is never overridden.
+        auth) is never overridden, except by an interceptor's Authorization.
         """
         headers = request.headers.copy()
         for name, value in self.headers.items():
             if name not in headers and name.lower() not in skip:
                 headers[name] = value
+        if self.authorization is not None:
+            headers["authorization"] = self.authorization
 
         url = request.url
         present = {k.lower() for k in url.params}
@@ -159,13 +169,14 @@ class _Transport(httpx.AsyncBaseTransport):
         exchange = self._find(request)
         if exchange is not None:
             request = exchange.apply(request, self._skip)
-        if self._signer is not None:
+        # Signing would replace an interceptor's Authorization, which wins on AWS.
+        if self._signer is not None and (exchange is None or exchange.authorization is None):
             await request.aread()  # the signature covers the body
             request = next(self._signer.auth_flow(request))
         response = await self._inner.handle_async_request(request)
         if exchange is not None:
             exchange.collect(response.headers)
-            if exchange.headers or exchange.query:
+            if exchange.headers or exchange.query or exchange.authorization is not None:
                 # Set for this caller: the shared client must not send it with other callers' requests.
                 response.headers.pop("set-cookie", None)
         return response

@@ -71,9 +71,8 @@ def _cmd_dev(args: argparse.Namespace) -> int:
         cfg.server.port = args.port
 
     reload_dirs = {str(Path(args.config).resolve().parent)}
-    for tc in cfg.targets:
-        if tc.type == "lambda":  # only Lambda targets have local code roots to watch
-            reload_dirs.update(cfg.resolved_code_roots(tc.lambda_))
+    for function in cfg.lambda_functions():
+        reload_dirs.update(cfg.resolved_code_roots(function))
 
     os.environ["LCGW_CONFIG"] = str(Path(args.config).resolve())
     url = f"http://{cfg.server.host}:{cfg.server.port}{cfg.server.path}"
