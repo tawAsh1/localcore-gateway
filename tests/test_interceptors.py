@@ -639,7 +639,8 @@ def test_hot_reload_and_shutdown(fn):
         assert _call(gw.url).status_code == 401
         first = pid_file.read_text()
         time.sleep(0.01)
-        fn.config(body.replace("401", "403"), "REQUEST")
+        # Another size too: Python reuses its .pyc for a same-size edit within the same second.
+        fn.config(body.replace("401", "403") + "  # edited", "REQUEST")
         assert _call(gw.url).status_code == 403
         pid = pid_file.read_text()
         assert pid != first
