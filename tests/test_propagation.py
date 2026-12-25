@@ -242,9 +242,8 @@ def test_name_limits():
     }
     assert _validate(ok).targets[0].metadata_configuration
     for field, bad in [
-        ("allowed_request_headers", [f"h{i}" for i in range(11)]),
-        ("allowed_response_headers", [f"h{i}" for i in range(11)]),
-        ("allowed_query_parameters", [f"h{i}" for i in range(11)]),
+        ("allowed_request_headers", ["X-A", "x-a"]),
+        ("allowed_response_headers", ["X-A", "x-a"]),
         ("allowed_request_headers", ["a" * 101]),
         ("allowed_query_parameters", ["b" * 41]),
         ("allowed_query_parameters", ["b[c]"]),
@@ -259,7 +258,7 @@ def test_names_used_by_outbound_auth_are_rejected():
     with pytest.raises(ValueError, match="API key"):
         _validate({"allowed_request_headers": ["x-key"]}, auth=key)
     with pytest.raises(ValueError, match="API key"):
-        _validate({"allowed_query_parameters": ["X-Key"]}, auth={**key, "in": "query"})
+        _validate({"allowed_query_parameters": ["x-key"]}, auth={**key, "in": "query"})
     with pytest.raises(ValueError, match="SigV4"):
         _validate({"allowed_request_headers": ["X-Amz-Date"]}, type="aws-gateway", auth={"type": "sigv4"})
 
@@ -295,12 +294,12 @@ def _lambda(tmp_path, metadata: dict | None = ALLOW, **lam) -> dict:
 def _custom(url: str, **headers) -> dict:
     result = _post(url, "fn___ctx", **headers).json()["result"]
     assert not result.get("isError"), result
-    return result["structuredContent"]
+    return json.loads(result["content"][0]["text"])
 
 
 HEADERS_KEY = "bedrockAgentCorePropagatedHeaders"
 QUERY_KEY = "bedrockAgentCorePropagatedQueryParameters"
-EXPECTED_HEADERS = {"X-Tenant-Id": "tenant-1", "x-trace": "trace-1"}
+EXPECTED_HEADERS = {"x-tenant-id": "tenant-1", "x-trace": "trace-1"}
 
 
 def test_lambda_native(tmp_path):
@@ -311,13 +310,36 @@ def test_lambda_native(tmp_path):
         _assert_no_leak(custom)
         # Allowlisted but not sent: the keys are absent, not empty.
         assert not {HEADERS_KEY, QUERY_KEY} & _custom(gw.url).keys()
-        assert _custom(gw.url + "?version=1&version=2")[QUERY_KEY] == {"version": "1,2"}
+
+
+def test_lambda_gets_names_as_the_client_spelled_them(tmp_path):
+    metadata = {
+        "allowed_request_headers": ["x-tenant-id", "X-Empty", "x-dup"],
+        "allowed_query_parameters": ["version", "empty"],
+    }
+    # httpx sends header names as given. Raw pairs, since a dict cannot repeat a name.
+    pairs = [("X-TENANT-id", "t"), ("x-empty", ""), ("X-Dup", "first"), ("x-dup", "second")]
+    with serve_gateway(_lambda(tmp_path, metadata) | {"server": {"stateless": True}}) as gw:
+        url = f"{gw.url}?VERSION=%E3%81%82+b&version=2&empty="
+        result = httpx.post(url, json=_rpc("fn___ctx"), headers=pairs).json()["result"]
+    custom = json.loads(result["content"][0]["text"])
+    assert custom[HEADERS_KEY] == {"X-TENANT-id": "t", "x-empty": "", "X-Dup": "first"}
+    assert custom[QUERY_KEY] == {"VERSION": "\u3042 b", "empty": ""}
+
+
+def test_lambda_client_context_limit(tmp_path, caplog):
+    with serve_gateway(_lambda(tmp_path)) as gw:
+        assert _custom(gw.url, **{"x-trace": "a" * 3000})[HEADERS_KEY] == {"x-trace": "a" * 3000}
+        result = _post(gw.url, "fn___ctx", **{"x-trace": "a" * 3500}).json()["result"]
+    assert result["isError"]
+    assert result["content"][0]["text"].startswith("Invalid request to Lambda function")
+    assert "aaaa" not in caplog.text + json.dumps(result)
 
 
 def test_lambda_json_string(tmp_path):
     with serve_gateway(_lambda(tmp_path, propagated_headers_encoding="JSON_STRING")) as gw:
         custom = _custom(gw.url + QUERY, **CLIENT_HEADERS)
-    assert custom[HEADERS_KEY] == '{"X-Tenant-Id":"tenant-1","x-trace":"trace-1"}'
+    assert custom[HEADERS_KEY] == '{"x-tenant-id":"tenant-1","x-trace":"trace-1"}'
     assert custom[QUERY_KEY] == '{"version":"v 1"}'
 
 
@@ -345,8 +367,8 @@ def test_lambda_sam_and_aws(tmp_path, monkeypatch, backend, encoding):
 
 def test_invalid_header_values_are_dropped(tmp_path, caplog):
     with serve_gateway(_lambda(tmp_path)) as gw:
-        custom = _custom(gw.url, **{"x-tenant-id": "a" * 4097, "x-trace": "a" * 4096})
-        assert custom[HEADERS_KEY] == {"x-trace": "a" * 4096}
+        custom = _custom(gw.url, **{"x-tenant-id": "a" * 4097, "x-trace": "ok"})
+        assert custom[HEADERS_KEY] == {"x-trace": "ok"}
         custom = _custom(gw.url, **{"x-tenant-id": "caf\u00e9".encode("latin-1")})
         assert HEADERS_KEY not in custom
     assert "'X-Tenant-Id' not propagated" in caplog.text
@@ -613,7 +635,7 @@ def test_response_headers_of_an_error_response():
     ):
         response = _post(gw.url, "t___fail")
     assert response.json()["result"]["isError"]
-    assert "HTTP error 429" in response.text
+    assert "Client error: API request failed with status: 429 - slow down" in response.text
     assert response.headers["x-rate-left"] == "7"
 
 

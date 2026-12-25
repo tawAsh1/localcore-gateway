@@ -21,8 +21,26 @@ from mcp.server.lowlevel.server import request_ctx
 from starlette.datastructures import MutableHeaders
 from starlette.requests import Request
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+from uvicorn.protocols.http.httptools_impl import HttpToolsProtocol
 
 _SCOPE_KEY = "localcore_gateway.response_headers"
+_NAMES_KEY = "localcore_gateway.header_names"
+
+# For uvicorn's `http` option. A string: the `lcgw dev` reloader pickles it.
+HTTP_PROTOCOL = f"{__name__}:HeaderNamesProtocol"
+
+
+class HeaderNamesProtocol(HttpToolsProtocol):
+    """Notes how the client spelled header names, which ASGI lower-cases."""
+
+    def on_message_begin(self) -> None:
+        super().on_message_begin()
+        self.scope[_NAMES_KEY] = {}
+
+    def on_header(self, name: bytes, value: bytes) -> None:
+        super().on_header(name, value)
+        spelled = name.decode("latin-1")
+        self.scope[_NAMES_KEY].setdefault(spelled.lower(), spelled)
 
 
 @dataclass
@@ -38,6 +56,8 @@ class RequestMetadata:
     """What targets may propagate from one client request."""
 
     headers: Mapping[str, str] = field(default_factory=dict, repr=False)  # lower-case names
+    # Lower-case name -> the client's spelling, where the server recorded it.
+    header_names: Mapping[str, str] = field(default_factory=dict)
     query: tuple[tuple[str, str], ...] = field(default=(), repr=False)  # decoded, in order
     # None when nothing listens for them (no target returns response headers).
     response_headers: ResponseHeaders | None = field(default=None, repr=False)
@@ -49,10 +69,11 @@ def _from_http(request: Request) -> RequestMetadata:
         # AgentCore drops client headers with an underscore in the name:
         # many servers cannot tell `x_tenant` from `x-tenant`.
         if "_" not in name:
-            headers[name] = f"{headers[name]}, {value}" if name in headers else value
+            headers.setdefault(name, value)  # as on AWS, the first of several wins
     query = request.scope.get("query_string", b"").decode("latin-1")
     return RequestMetadata(
         headers=headers,
+        header_names=request.scope.get(_NAMES_KEY, {}),
         query=tuple(parse_qsl(query, keep_blank_values=True)),
         response_headers=request.scope.get(_SCOPE_KEY),
     )

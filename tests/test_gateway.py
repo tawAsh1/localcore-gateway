@@ -33,7 +33,7 @@ async def test_call_tool_end_to_end(gateway):
     mcp, _ = gateway
     async with Client(mcp) as client:
         res = await client.call_tool("demo___add", {"a": 2, "b": 40})
-    assert res.structured_content == {"sum": 42.0}
+    assert res.content[0].text == '{"sum":42.0}'
 
 
 async def test_lambda_error_surfaces_as_tool_error(gateway):
@@ -62,6 +62,6 @@ async def test_multi_target_aggregation_and_independence(gateway):
         math_add = await client.call_tool("math___add", {"a": 2, "b": 40})
         math_mul = await client.call_tool("math___mul", {"a": 6, "b": 7})
     # demo___add and math___add are different Lambdas, different shapes.
-    assert demo_add.structured_content == {"sum": 42.0}
-    assert math_add.structured_content == {"result": 42.0}
-    assert math_mul.structured_content == {"result": 42.0}
+    assert demo_add.content[0].text == '{"sum":42.0}'
+    assert math_add.content[0].text == '{"result":42.0}'
+    assert math_mul.content[0].text == '{"result":42.0}'

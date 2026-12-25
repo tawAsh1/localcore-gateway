@@ -206,8 +206,23 @@ _INVALID_SCHEMAS = {
 # Rejected per the docs, but not checked client-side by botocore.
 _INVALID_SERVICE_SIDE = {
     "unknown type": (_obj(u={"type": "null"}), 'inputSchema.properties.u.type ("null")'),
-    "non-object top level": ({"type": "string"}, 'top-level schema type must be `object` -- at inputSchema.type ("str'),
 }
+
+
+def test_non_object_top_level_is_only_a_warning():
+    # AWS accepted a top-level array.
+    [finding] = preflight(_lambda_cfg({"type": "array", "items": {"type": "string"}}))
+    assert finding.severity == "WARN"
+    assert finding.message.endswith('-- at inputSchema.type ("array")')
+
+
+def test_more_propagated_names_than_documented_is_a_warning():
+    # AWS documents 10 and accepted 11.
+    metadata = {"allowed_request_headers": [f"x-{i}" for i in range(11)], "allowed_query_parameters": ["q"]}
+    target = {"type": "mcp", "name": "up", "url": "https://h.example/mcp", "metadata_configuration": metadata}
+    [finding] = preflight(_cfg(targets=[target]))
+    assert finding.severity == "WARN"
+    assert finding.location == "targets[up].metadata_configuration.allowed_request_headers"
 
 
 @pytest.mark.parametrize("schema", _VALID_SCHEMAS.values(), ids=_VALID_SCHEMAS)

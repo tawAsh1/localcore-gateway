@@ -39,7 +39,7 @@ files it references (`spec_file`, `tool_schema_file`, `env_file`).
 | `path` | string | `/mcp` | |
 | `stateless` | bool | `false` | serving mode (below). **Default changed in 0.x**: sessions + SSE |
 | `history` | int | `1000` | invocation-history ring buffer size (backs `lcgw tail` / `GET /-/invocations`) |
-| `contract_checks` | `off` \| `warn` \| `error` | `off` | validate tool arguments/results against the declared JSON Schemas (below) |
+| `contract_checks` | `off` \| `warn` \| `error` | `off` | validate tool results against the declared output schemas (below) |
 | `exception_level` | `DEBUG` \| `NONE` | `DEBUG` | detail of the errors clients get, AgentCore's `exceptionLevel` (below). AWS's API default corresponds to `NONE` |
 
 ### `stateless` — serving mode
@@ -73,19 +73,22 @@ when AWS adopts the stateless spec.
 
 ### `contract_checks` — catching schema drift locally
 
-A local dev aid, **off by default for fidelity**: the real gateway validates
-neither arguments nor results, and neither does this stack by default (note:
-the python MCP SDK's *client* validates results on its own — that's the
-consumer's stack, not the gateway). With checks on, every invocation is
-validated at the gateway — arguments against `inputSchema` before dispatch,
-successful results against `outputSchema` (when declared) after:
+A local dev aid, **off by default for fidelity**: the real gateway does not
+validate results, and neither does this stack by default (note: the python MCP
+SDK's *client* validates the results of MCP targets on its own — that's the
+consumer's stack, not the gateway). With checks on, successful results are
+validated against `outputSchema`, when declared:
 
 - `warn` — the payload still passes through, but a WARNING is logged and the
   invocation record gets a `contract_violation` field (`lcgw tail` marks the
   line with `[contract: ...]`).
 - `error` — the call returns the standard error envelope with
-  `errorType: "ContractViolation"` instead of the result (argument
-  violations short-circuit before the backend is invoked).
+  `errorType: "ContractViolation"` instead of the result.
+
+Arguments are validated against `inputSchema` before the target is called,
+**whatever this setting says**, because the real gateway does that too. The
+caller gets AWS's error text (`ValidationException - Parameter validation
+failed: ...`, see [aws-observed-behavior.md](aws-observed-behavior.md#arguments)).
 
 ### `exception_level` — error detail for clients (`exceptionLevel`)
 
@@ -103,20 +106,20 @@ without debugging.
   gateway's log and the invocation history (`lcgw tail`) only.
 
 This covers every failure the gateway reports for a target, whatever its type:
-function errors, HTTP errors, unreachable or timed-out backends, a JSON-RPC
-error in answer to an MCP target's `tools/call`, and the canned errors of mock
-targets, which stand in for these. `lcgw invoke` always shows the detail.
+function errors, HTTP errors, unreachable or timed-out backends, and the canned
+errors of mock targets, which stand in for these. `lcgw invoke` always shows the detail.
 
-AWS does not document the following cases; these are our choices:
+Not covered:
 
 | Case | `DEBUG` | `NONE` |
 |---|---|---|
+| Invalid arguments ([measured](aws-observed-behavior.md#arguments)) | detailed, no `_meta.debug` | same |
+| `mcp`, `aws-gateway`: the upstream answers with a JSON-RPC error, or with HTTP 401 or 403 ([measured](aws-observed-behavior.md#mcp-server-targets)) | the upstream's message, no `_meta.debug`. For `prompts/get` and `resources/read` a JSON-RPC error | same |
+| Unknown tool, prompt or resource name ([measured](aws-observed-behavior.md#unknown-names)) | JSON-RPC error `-32602` | same |
 | `isError: true` result of an upstream MCP server (`mcp`, `aws-gateway`) | unchanged | unchanged: it is the tool's own answer |
 | URL elicitation (JSON-RPC error `-32042`) | forwarded | forwarded: the client has to act on it |
-| `ContractViolation` from `contract_checks: error` | detailed | generic message (AWS lists parameter validation errors among those it hides) |
-| `prompts/get`, `resources/read`: the upstream answers with a JSON-RPC error | unchanged | unchanged: they have no `isError`, so this is how the upstream says e.g. "not found" |
+| `ContractViolation` from `contract_checks: error` | detailed | generic message |
 | `prompts/get`, `resources/read`: any other failure (unreachable, timeout) | JSON-RPC error with the detail | JSON-RPC error `-32603` with the generic message |
-| Unknown tool, prompt or resource name | unchanged | unchanged: no target is involved |
 
 An upstream error with code `-32000` counts as "any other failure": the MCP
 SDK reports a dropped connection with the same code.
@@ -257,6 +260,8 @@ Both pass through as the upstream sent them:
   tools with an output schema the gateway adds its own `lcgw` key to `_meta`.
   `lcgw invoke` and `lcgw tail` show a reduced view: the structured content,
   else the joined text.
+- A JSON-RPC error of the upstream becomes an `isError` result reading
+  `McpException - MCP invocation failed: <message>`, as on AWS.
 - Errors the gateway itself raises (upstream unreachable, timeout, contract
   violation) are still a JSON `{"errorMessage", "errorType"}` text block, or
   the generic message with [`exception_level: NONE`](#exception_level--error-detail-for-clients-exceptionlevel).
@@ -443,16 +448,14 @@ without touching the agent. **Local-only, no AWS analog.** Static for
 | `tools` | list | required, non-empty | mocked tools (below) |
 
 Each tool is a normal [ToolSpec](#a-tool-toolspec) (name / description /
-`inputSchema` / `outputSchema`, advertised via `tools/list` as usual) plus
-**exactly one** of:
+`inputSchema` / `outputSchema`) plus **exactly one** of:
 
 | Key | Type | Notes |
 |---|---|---|
-| `response` | any YAML value | returned verbatim as the tool payload (`response: null` is a valid canned value) |
+| `response` | any YAML value | handled like a Lambda function's [return value](lambda-handlers.md#return-values--mcp-result) (`response: null` is a valid canned value) |
 | `error` | `{message, type}` | returned as the standard error envelope (`errorMessage`/`errorType`); `type` defaults to `MockError` |
 
-Arguments are accepted and ignored (with `contract_checks` on they are still
-schema-validated first).
+Arguments are validated against `inputSchema`, then ignored.
 
 ```yaml
 targets:
@@ -600,9 +603,11 @@ all others as HTTP headers and query parameters.
 
 **AWS's rules, checked when the config is loaded:**
 
-- At most 10 entries per list, of letters, digits, `-` and `_`; up to 100
-  characters for headers, 40 for query parameters. (AWS documents the
-  character set for headers only; we apply it to query parameters too.)
+- Names of letters, digits, `-` and `_`; up to 100 characters for headers, 40
+  for query parameters. (AWS documents the character set for headers only; we
+  apply it to query parameters too.)
+- No header names that differ only in case. More than 10 entries per list, the
+  documented maximum, is only a `lcgw preflight` warning: AWS accepted 11.
 - No header from AWS's
   [restricted list](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-headers.html#gateway-headers-restrictions)
   (`Authorization`, `Cookie`, `Content-Type`, `X-Forwarded-For`, …), and no
@@ -613,7 +618,11 @@ all others as HTTP headers and query parameters.
 
 **At request time:**
 
-- Header names match case-insensitively, query parameter names exactly.
+- Header and query parameter names match case-insensitively and are passed on as
+  the client spelled them. Of several with the same name, the first wins.
+- For Lambda targets the client context, propagated values included, may be at
+  most 3583 bytes of JSON. More fails the call, as on AWS
+  ([details](aws-observed-behavior.md#header-and-query-parameter-propagation)).
 - Client headers with an underscore in the name are dropped, as on AWS.
 - Header values, in both directions, may be at most 4 KB of printable ASCII.
   AWS does not document what happens to others. Our choice: the header is
@@ -651,7 +660,7 @@ repeats them.
 | `name` | string | required | un-prefixed tool name |
 | `description` | string | `""` | shown in `tools/list` |
 | `inputSchema` | object | `{"type":"object","properties":{}}` | JSON Schema for the tool's arguments (AgentCore `toolSchema.inlinePayload`) |
-| `outputSchema` | object | – | optional output schema (AgentCore `ToolDefinition.outputSchema`); advertised via MCP `tools/list` |
+| `outputSchema` | object | – | optional output schema (AgentCore `ToolDefinition.outputSchema`), used by `contract_checks`. As on AWS, `tools/list` does not show it |
 
 `inputSchema` / `outputSchema` may also be written as `input_schema` /
 `output_schema`.

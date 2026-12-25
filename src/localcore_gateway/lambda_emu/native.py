@@ -264,8 +264,8 @@ class NativeLambdaInvoker(LambdaInvoker):
                 resp = None
                 function_error = "Unhandled"
                 payload: Any = {
-                    "errorMessage": f"{req_id} Task timed out after {cfg.timeout_sec:.2f} seconds",
-                    "errorType": "TimeoutError",
+                    "errorType": "Sandbox.Timedout",
+                    "errorMessage": f"RequestId: {req_id} Error: Task timed out after {cfg.timeout_sec:.2f} seconds",
                 }
                 output = f"{req_id} Task timed out after {cfg.timeout_sec:.2f} seconds\n"
                 await self._kill()  # hard kill (true Lambda termination)

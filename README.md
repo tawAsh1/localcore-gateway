@@ -36,7 +36,10 @@ is for the *Runtime*, not the Gateway). This fills that gap.
 - **AgentCore Lambda contract** — the tool arguments are passed as the Lambda
   **event**; the tool identity is delivered via
   `context.client_context.custom['bedrockAgentCoreToolName']`; the Lambda's
-  return value becomes the tool result.
+  return value becomes the tool result, as JSON text.
+- **Argument validation** — arguments are checked against the tool's input
+  schema before the target is called, with the error text the real gateway
+  returns.
 - **OpenAPI targets** — a REST API's spec becomes MCP tools; the tool name is
   the operation's `operationId` **verbatim** (as the real gateway does, not a
   slugified form), spec-level security is ignored (auth configured out of
@@ -98,9 +101,9 @@ See [`examples/hybrid_config.yaml`](examples/hybrid_config.yaml) and the
   canned responses/errors, so the agent can be developed before the tools
   exist. No AWS analog.
 - **Contract checks** (`server.contract_checks: warn|error`) — validate tool
-  arguments and results against the declared JSON Schemas at the gateway,
-  catching schema/handler drift before deploying. Off by default (the real
-  gateway doesn't validate).
+  results against the declared output schemas at the gateway, catching
+  schema/handler drift before deploying. Off by default (the real gateway
+  doesn't validate results).
 - **`localcore_gateway.testing`** — public pytest helpers: `serve_gateway`
   spins up the full gateway on an ephemeral port, `call_tool` makes one-shot
   assertions. See [Testing your handlers](docs/testing.md).
@@ -124,6 +127,7 @@ See [`examples/hybrid_config.yaml`](examples/hybrid_config.yaml) and the
 - [Configuration reference](docs/configuration.md) — every config field
 - [Writing Lambda handlers](docs/lambda-handlers.md) — the handler contract, multi-tool, errors, logs, native vs sam
 - [Testing your handlers](docs/testing.md) — `localcore_gateway.testing`, mock targets, contract checks in pytest
+- [Observed AWS behavior](docs/aws-observed-behavior.md) — what a real gateway was measured to do, and where this one differs
 - [CLI reference](docs/cli.md) — `serve` / `dev` / `tools` / `invoke` / `sync` / `tail` / `schema` / `preflight`
 - [Connecting agents](docs/connecting-agents.md) — point an MCP client at it; promote to real AWS
 

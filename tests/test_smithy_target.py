@@ -161,7 +161,9 @@ async def test_discovery_naming_and_schemas():
             "enum": ["celsius", "fahrenheit"],
             "default": "celsius",
         }
-        assert tools["weather___GetCurrentWeather"].outputSchema["properties"]["temperature"] == {"type": "number"}
+        assert tools["weather___GetCurrentWeather"].outputSchema is None  # results have no structured content
+        [td] = [t for t in targets[0].list_tools() if t.name == "GetCurrentWeather"]
+        assert td.output_schema["properties"]["temperature"] == {"type": "number"}
     finally:
         for t in targets:
             await t.aclose()

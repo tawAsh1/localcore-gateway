@@ -34,6 +34,7 @@ from localcore_gateway.config import GatewayConfig, load_config
 from localcore_gateway.gateway import build_gateway, sync_targets
 from localcore_gateway.history import InvocationLog
 from localcore_gateway.request_context import ResponseHeadersMiddleware
+from localcore_gateway.wire import RequestCheckMiddleware
 
 
 def _hide_query(record: logging.LogRecord) -> bool:
@@ -88,8 +89,12 @@ def build_app(cfg: GatewayConfig) -> tuple[Any, Any, list[Any]]:
     # elicitation/sampling passthrough can flow. `server.stateless: true`
     # restores the pre-May-2026 behavior (buffered JSON, no sessions).
     #
-    # Like AWS, serve any Accept header; the SDK alone answers 406.
-    middleware = [Middleware(AcceptCompatMiddleware, path=cfg.server.path)]
+    # Like AWS, refuse malformed requests with HTTP 400 and serve any Accept
+    # header, where the SDK alone answers 200 and 406.
+    middleware = [
+        Middleware(RequestCheckMiddleware, path=cfg.server.path),
+        Middleware(AcceptCompatMiddleware, path=cfg.server.path),
+    ]
     # Only when needed, since it holds back the start of SSE responses.
     if any(t.type != "mock" and t.metadata_configuration.allowed_response_headers for t in cfg.targets):
         middleware.insert(0, Middleware(ResponseHeadersMiddleware, path=cfg.server.path))

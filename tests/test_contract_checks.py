@@ -53,49 +53,18 @@ async def _call(cfg, name, args, history=None):
             await t.aclose()
 
 
-@pytest.fixture
-def raw_results(monkeypatch):
-    """Disable the python MCP SDK's CLIENT-side output validation.
-
-    The SDK's ClientSession independently validates non-error results against
-    the advertised outputSchema (that's the CONSUMER's stack, out of the
-    gateway's hands -- a python-SDK agent behaves the same against the real
-    gateway). Off here so pass-through tests observe what the gateway sent.
-    """
-
-    async def _noop(_self, _name, _result):
-        return None
-
-    from mcp.client.session import ClientSession
-
-    monkeypatch.setattr(ClientSession, "_validate_tool_result", _noop)
-
-
-@pytest.mark.usefixtures("raw_results")
 async def test_off_passes_violating_payload_untouched():
-    # Also pins the SDK bypass: without it, the MCP SDK's wire layer would
-    # hard-error ("Output validation error") on the advertised outputSchema.
     res = await _call(_cfg("off"), "m___bad", {"a": 1})
     assert not res.is_error
-    assert res.structured_content == {"ok": "not-a-bool"}
+    assert res.content[0].text == '{"ok":"not-a-bool"}'
 
 
-@pytest.mark.usefixtures("raw_results")
-async def test_off_passes_bad_arguments_through():
-    # Pins that fastmcp does NOT validate arguments by default
-    # (strict_input_validation=False): the bad args reach the target.
-    res = await _call(_cfg("off"), "m___bad", {"a": "not-an-int"})
-    assert not res.is_error
-    assert res.structured_content == {"ok": "not-a-bool"}  # canned response came back
-
-
-@pytest.mark.usefixtures("raw_results")
 async def test_warn_passes_payload_and_flags(caplog):
     history = InvocationLog(10)
     with caplog.at_level(logging.WARNING, logger="lcgw"):
         res = await _call(_cfg("warn"), "m___bad", {"a": 1}, history=history)
     assert not res.is_error
-    assert res.structured_content == {"ok": "not-a-bool"}  # still passes through
+    assert res.content[0].text == '{"ok":"not-a-bool"}'  # still passes through
     assert any("contract violation" in r.getMessage() for r in caplog.records)
     records, _ = history.since(0)
     assert "'not-a-bool' is not of type 'boolean'" in records[0]["contract_violation"]
@@ -103,16 +72,6 @@ async def test_warn_passes_payload_and_flags(caplog):
     from localcore_gateway.__main__ import _format_invocation
 
     assert "[contract:" in _format_invocation(records[0])
-
-
-@pytest.mark.usefixtures("raw_results")
-async def test_warn_flags_bad_arguments(caplog):
-    history = InvocationLog(10)
-    with caplog.at_level(logging.WARNING, logger="lcgw"):
-        res = await _call(_cfg("warn"), "m___bad", {}, history=history)
-    assert not res.is_error  # payload still passes through
-    records, _ = history.since(0)
-    assert records[0]["contract_violation"].startswith("arguments")
 
 
 async def test_error_returns_contract_violation_envelope_for_output():
@@ -127,12 +86,13 @@ async def test_error_returns_contract_violation_envelope_for_output():
     assert records[0]["contract_violation"] is not None
 
 
-async def test_error_rejects_bad_arguments_before_dispatch():
-    res = await _call(_cfg("error"), "m___bad", {"a": "not-an-int"})
+@pytest.mark.parametrize("checks", ["off", "warn", "error"])
+async def test_arguments_are_validated_whatever_the_setting(checks):
+    history = InvocationLog(10)
+    res = await _call(_cfg(checks), "m___bad", {"a": "x"}, history=history)
     assert res.is_error
-    text = "".join(getattr(b, "text", "") for b in res.content)
-    assert "ContractViolation" in text
-    assert "arguments" in text
+    assert res.content[0].text.startswith("ValidationException - ")
+    assert history.since(0)[0][0]["contract_violation"] is None
 
 
 async def test_valid_calls_unaffected_in_error_mode():

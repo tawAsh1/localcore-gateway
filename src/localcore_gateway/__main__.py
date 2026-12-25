@@ -28,6 +28,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
 
     from localcore_gateway.app import build_app
+    from localcore_gateway.request_context import HTTP_PROTOCOL
 
     cfg = load_config(args.config)
     if args.host:
@@ -42,6 +43,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
                 app,
                 host=cfg.server.host,
                 port=cfg.server.port,
+                http=HTTP_PROTOCOL,
                 log_level="info",
             )
         )
@@ -59,6 +61,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
 def _cmd_dev(args: argparse.Namespace) -> int:
     import uvicorn
+
+    from localcore_gateway.request_context import HTTP_PROTOCOL
 
     cfg = load_config(args.config)
     if args.host:
@@ -80,6 +84,7 @@ def _cmd_dev(args: argparse.Namespace) -> int:
         factory=True,
         host=cfg.server.host,
         port=cfg.server.port,
+        http=HTTP_PROTOCOL,
         reload=True,
         reload_dirs=sorted(reload_dirs),
         reload_includes=["*.py", Path(args.config).name],  # uvicorn watches only *.py by default
@@ -96,8 +101,8 @@ def _cmd_tools(args: argparse.Namespace) -> int:
             "name": full_name(t, td.name),
             "description": td.description,
             "inputSchema": td.input_schema,
-            # Only when declared (optional, mirrors MCP / AgentCore).
-            **({"outputSchema": td.output_schema} if td.output_schema is not None else {}),
+            # As in tools/list: MCP targets only, when declared.
+            **({"outputSchema": td.output_schema} if t.shows_output_schema and td.output_schema is not None else {}),
         }
         for t in targets
         for td in t.list_tools()

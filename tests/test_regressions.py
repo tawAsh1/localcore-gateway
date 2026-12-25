@@ -113,16 +113,18 @@ async def test_init_failure_is_recorded_in_history(tmp_path):
 
 
 @pytest.mark.parametrize("prop", [{"type": "strng"}, {"$ref": "#/$defs/missing"}])
-async def test_warn_mode_survives_an_invalid_declared_schema(prop):
+async def test_warn_mode_survives_an_invalid_declared_schema(prop, caplog):
     history = InvocationLog(10)
-    tool = {"name": "t", "response": {"a": 1}, "inputSchema": {"type": "object", "properties": {"a": prop}}}
+    schema = {"type": "object", "properties": {"a": prop}}
+    tool = {"name": "t", "response": {"a": 1}, "inputSchema": schema, "outputSchema": schema}
     mcp, _ = build_gateway(
         GatewayConfig.model_validate(
             {"server": {"contract_checks": "warn"}, "targets": [{"type": "mock", "name": "d", "tools": [tool]}]}
         ),
         history,
     )
-    assert (await mcp.call_tool("d___t", {"a": 1})).structured_content == {"a": 1}
+    assert (await mcp.call_tool("d___t", {"a": 1})).content[0].text == '{"a":1}'
+    assert "arguments not validated" in caplog.text
     assert "schema is invalid" in history.since(0)[0][0]["contract_violation"]
 
 

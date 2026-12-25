@@ -18,7 +18,6 @@ translation via its ``RequestDirector``). We reuse only that engine:
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 import httpx
@@ -61,6 +60,15 @@ def _build_auth(a: OpenAPIAuthConfig) -> httpx.Auth | None:
     if a.type == "apikey":
         return _ApiKeyAuth(a.in_, a.name, a.value or "")
     return None
+
+
+class _HttpError(Exception):
+    """An HTTP error status. Its text is AWS's, not wrapped in an error envelope."""
+
+    def __init__(self, response: httpx.Response) -> None:
+        side = {4: "Client error: ", 5: "Server error: "}.get(response.status_code // 100, "")
+        detail = f" - {response.text}" if response.text else ""
+        super().__init__(f"{side}API request failed with status: {response.status_code}{detail}")
 
 
 class OpenAPITarget(Target):
@@ -125,6 +133,8 @@ class OpenAPITarget(Target):
         try:
             with Exchange(self._cfg.metadata_configuration, self._cfg.name):
                 payload = await self._request(t, arguments)
+        except _HttpError as exc:
+            return ToolOutcome(payload=str(exc), is_error=True)
         except Exception as exc:  # noqa: BLE001  # any failure -> tool error
             return ToolOutcome(
                 payload={"errorMessage": str(exc), "errorType": type(exc).__name__},
@@ -157,16 +167,12 @@ class OpenAPITarget(Target):
         except httpx.RequestError as e:
             raise ValueError(f"Request error ({type(e).__name__}): {e!s}") from e
 
-        try:
-            body, is_json = response.json(), True
-        except json.JSONDecodeError:
-            body, is_json = response.text, False
         if not response.is_success:
-            detail = f" - {body}" if body or is_json else ""
-            raise ValueError(f"HTTP error {response.status_code}: {response.reason_phrase}{detail}")
-        if is_json and (not isinstance(body, dict) or (tool.output_schema or {}).get("x-fastmcp-wrap-result")):
-            return {"result": body}
-        return body
+            raise _HttpError(response)
+        try:
+            return response.json()
+        except ValueError:
+            return {"content": response.text}  # AWS's form for text and empty bodies
 
     async def aclose(self) -> None:
         await self._client.aclose()

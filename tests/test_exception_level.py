@@ -17,7 +17,7 @@ from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from conftest import free_port, serve_asgi
+from conftest import failing_calls, free_port, serve_asgi
 from localcore_gateway.__main__ import main
 from localcore_gateway.config import GatewayConfig
 from localcore_gateway.targets.mock_target import MockTarget
@@ -83,14 +83,12 @@ def _failing(kind: str, tmp_path):
     elif kind == "smithy":
         with serve_asgi(Starlette(routes=[Route("/{rest:path}", _boom)])) as base:
             target = {"type": "smithy", "name": "t", "model": WEATHER_MODEL, "base_url": base}
-            yield target, "t___GetCurrentWeather", {}, "secret-detail"
+            yield target, "t___GetCurrentWeather", {"location": "Oslo"}, "secret-detail"
     elif kind == "mcp":
-
-        def fail() -> mt.CallToolResult:
-            raise UrlElicitationRequiredError([])  # nothing to forward: an upstream protocol error
-
-        with _upstream([_tool("f")], fail) as url:
-            yield {"type": "mcp", "name": "t", "url": url}, "t___f", {}, "McpError"
+        srv = FastMCP("up")
+        srv.tool(lambda: "ok", name="f")
+        with serve_asgi(failing_calls(srv.http_app(path="/mcp"), 500)) as base:
+            yield {"type": "mcp", "name": "t", "url": f"{base}/mcp"}, "t___f", {}, "500 Internal Server Error"
 
 
 KINDS = ["lambda", "lambda-unreachable", "mock", "openapi", "smithy", "mcp"]
@@ -145,21 +143,19 @@ def test_exception_escaping_a_target(level, monkeypatch, tmp_path):
 
 
 @LEVELS
-@pytest.mark.parametrize("side", ["arguments", "result"])
-def test_contract_violation(level, side):
+def test_contract_violation(level):
     tool = {
         "name": "f",
-        "inputSchema": {"type": "object", "required": ["a"]},
         "outputSchema": OUTPUT_SCHEMA,
         "response": {"n": "secret-detail"},
     }
     with _serve(level, {"type": "mock", "name": "t", "tools": [tool]}, contract_checks="error") as gw:
-        result = _call(gw.url, "t___f", {"a": 1} if side == "result" else {})["result"]
+        result = _call(gw.url, "t___f")["result"]
         [record] = _history(gw)
     assert result["isError"]
     text = result["content"][0]["text"]
     assert text == GENERIC if level == "NONE" else "ContractViolation" in text
-    assert record["contract_violation"].startswith(side)
+    assert record["contract_violation"].startswith("result")
 
 
 @LEVELS
@@ -197,11 +193,13 @@ def test_url_elicitation_is_forwarded(level):
 def test_level_survives_a_sync(level):
     tools = [_tool("old")]
 
-    def fail() -> mt.CallToolResult:
-        raise UrlElicitationRequiredError([])
-
-    with _upstream(tools, fail) as url, _serve(level, {"type": "mcp", "name": "up", "url": url}) as gw:
-        tools[:] = [_tool("new")]
+    bad = mt.CallToolResult(content=[], structuredContent={"n": "x"})
+    target = {"type": "mcp", "name": "up"}
+    with (
+        _upstream(tools, lambda: bad) as url,
+        _serve(level, {**target, "url": url}, contract_checks="error") as gw,
+    ):
+        tools[:] = [_tool("new", outputSchema=OUTPUT_SCHEMA)]
         assert httpx.post(f"{gw.base_url}/-/sync").json()["targets"]["up"]["added"] == ["new"]
         text = _call(gw.url, "up___new")["result"]["content"][0]["text"]
     assert (text == GENERIC) is (level == "NONE")
@@ -291,10 +289,12 @@ def test_unreachable_upstream_for_prompts_and_resources(level, method, params, c
 @LEVELS
 @READS
 def test_upstream_error_answer_to_prompts_and_resources(level, method, params):
+    operation = "getPrompt" if method == "prompts/get" else "readResource"
     with _catalog() as (url, state), _serve(level, {"type": "mcp", "name": "up", "url": url}) as gw:
         state["error"] = mt.ErrorData(code=-32002, message="no such document", data={"uri": "doc://x"})
         error = _rpc(gw.url, method, params)["error"]
-    assert error == {"code": -32002, "message": "no such document", "data": {"uri": "doc://x"}}
+    message = f"McpException - MCP {operation} failed: no such document"
+    assert error == {"code": -32002, "message": message, "data": {"uri": "doc://x"}}
 
 
 @LEVELS

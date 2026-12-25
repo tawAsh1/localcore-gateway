@@ -57,7 +57,7 @@ import asyncio
 import concurrent.futures
 import contextlib
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -70,6 +70,8 @@ from mcp import ClientSession
 from mcp.shared._httpx_utils import create_mcp_http_client
 from mcp.shared.exceptions import McpError
 from mcp.types import (
+    CONNECTION_CLOSED,
+    INTERNAL_ERROR,
     METHOD_NOT_FOUND,
     URL_ELICITATION_REQUIRED,
     ElicitRequestFormParams,
@@ -135,6 +137,27 @@ def _first_url_elicitation(error: ErrorData) -> ElicitRequestURLParams | None:
         except ValidationError:
             continue
         return ElicitRequestURLParams(message=e.message, url=e.url, elicitationId=e.elicitationId)
+    return None
+
+
+# McpErrors the MCP SDK's client makes up itself: request timeout, dropped
+# connection, HTTP 404 ("Session terminated"; the positive number is the SDK's).
+_CLIENT_SIDE_ERRORS = frozenset({408, CONNECTION_CLOSED, 32600})
+
+
+class UpstreamError(McpError):
+    """The upstream refused a prompts/get or resources/read: an answer, not a gateway failure."""
+
+
+def _refusal(exc: BaseException) -> ErrorData | None:
+    """The upstream's own answer behind a failed request; None if there was none."""
+    if isinstance(exc, McpError):
+        return None if exc.error.code in _CLIENT_SIDE_ERRORS else exc.error
+    cause: BaseException | None = exc
+    while cause is not None:
+        if isinstance(cause, httpx.HTTPStatusError) and cause.response.status_code in (401, 403):
+            return ErrorData(code=INTERNAL_ERROR, message="Authorization error when sending message")
+        cause = cause.__cause__
     return None
 
 
@@ -218,6 +241,12 @@ class _Catalog:
 class MCPTarget(Target):
     # In error messages; the aws-gateway subclass overrides it.
     _kind = "mcp"
+    shows_output_schema = True
+
+    @staticmethod
+    def _describe(operation: str, message: str) -> str:
+        """AWS's text for an error the upstream answered with."""
+        return f"McpException - {operation} failed: {message}"
 
     def __init__(self, cfg: MCPTargetConfig, gw: GatewayConfig) -> None:
         self._cfg = cfg
@@ -488,9 +517,14 @@ class MCPTarget(Target):
                 res = await client.call_tool_mcp(tool_name, arguments, progress_handler=progress_handler)
         except Exception as exc:  # noqa: BLE001  # any failure -> tool error
             payload: dict[str, Any] = {"errorMessage": str(exc), "errorType": type(exc).__name__}
-            elicitation = _first_url_elicitation(exc.error) if isinstance(exc, McpError) else None
-            if elicitation is not None:
-                payload["elicitation"] = elicitation.model_dump(by_alias=True, exclude_none=True)
+            refusal = _refusal(exc)
+            if refusal is None:
+                return ToolOutcome(payload=payload, is_error=True)
+            elicitation = _first_url_elicitation(refusal)
+            if elicitation is None:
+                text = self._describe("MCP invocation", refusal.message)
+                return ToolOutcome(payload=text, is_error=True, always_shown=True)
+            payload["elicitation"] = elicitation.model_dump(by_alias=True, exclude_none=True)
             return ToolOutcome(payload=payload, is_error=True, url_elicitation=elicitation)
         finally:
             if ctx is not None:
@@ -507,17 +541,32 @@ class MCPTarget(Target):
             payload = "".join(getattr(b, "text", "") for b in (res.content or []))
         return ToolOutcome(payload=payload, is_error=False, mcp_result=res)
 
+    @contextlib.contextmanager
+    def _upstream_errors(self, operation: str) -> Iterator[None]:
+        """Give an error the upstream answered with AWS's text; its code and data stay."""
+        try:
+            yield
+        except Exception as exc:
+            refusal = _refusal(exc)
+            if refusal is None:
+                raise
+            if refusal.code != URL_ELICITATION_REQUIRED:
+                refusal = refusal.model_copy(update={"message": self._describe(operation, refusal.message)})
+            raise UpstreamError(refusal) from exc
+
     async def get_prompt(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
         """``prompts/get``, proxied live to the upstream (AgentCore behavior)."""
-        client = await self._connected_client()
-        with self._exchange():
-            return await client.get_prompt(name, arguments)
+        with self._upstream_errors("MCP getPrompt"):
+            client = await self._connected_client()
+            with self._exchange():
+                return await client.get_prompt(name, arguments)
 
     async def read_resource(self, uri: str) -> Any:
         """``resources/read``, proxied live to the upstream."""
-        client = await self._connected_client()
-        with self._exchange():
-            return await client.read_resource(uri)
+        with self._upstream_errors("MCP readResource"):
+            client = await self._connected_client()
+            with self._exchange():
+                return await client.read_resource(uri)
 
     async def aclose(self) -> None:
         async with self._lock:

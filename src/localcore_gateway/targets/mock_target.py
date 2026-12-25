@@ -3,8 +3,9 @@
 Local-only, NO AWS analog -- this exists so you can develop and test the
 agent before the real tools do: each tool is declared with its normal
 schemas (advertised via tools/list like any other target) plus a canned
-``response`` (returned verbatim as the payload) or ``error`` (returned as
-the standard error envelope). Arguments are accepted and ignored. Static for
+``response`` (treated as a Lambda function's return value) or ``error``
+(returned as the standard error envelope). The target ignores the arguments;
+the gateway has validated them by then. Static for
 ``lcgw sync`` purposes (nothing to re-discover).
 """
 
@@ -14,6 +15,7 @@ from typing import Any
 
 from localcore_gateway.config import MockTargetConfig
 from localcore_gateway.targets.base import Target, ToolDef, ToolOutcome
+from localcore_gateway.targets.lambda_target import lambda_outcome
 
 
 class MockTarget(Target):
@@ -51,4 +53,4 @@ class MockTarget(Target):
                 payload={"errorMessage": spec.error.message, "errorType": spec.error.type},
                 is_error=True,
             )
-        return ToolOutcome(payload=spec.response, is_error=False)
+        return lambda_outcome(spec.response)

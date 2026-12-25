@@ -23,8 +23,8 @@ AgentCore Gateway invokes the Lambda with:
 
 The handler's **return value** becomes the MCP tool result. A raised exception
 becomes a Lambda error envelope and surfaces to the MCP client as a tool error.
-If a tool declares an `outputSchema` (config — see configuration.md), it is
-advertised via MCP `tools/list`.
+The handler is only called with arguments that match the tool's `inputSchema`;
+the gateway refuses others, as AWS does.
 
 ```python
 SEP = "___"
@@ -53,7 +53,8 @@ if at least one allowlisted name was on the request, so read it with `.get()`:
 ```python
 def handler(event, context):
     custom = context.client_context.custom
-    tenant = custom.get("bedrockAgentCorePropagatedHeaders", {}).get("x-tenant-id")
+    headers = custom.get("bedrockAgentCorePropagatedHeaders", {})
+    tenant = {name.lower(): value for name, value in headers.items()}.get("x-tenant-id")
     version = custom.get("bedrockAgentCorePropagatedQueryParameters", {}).get("version")
 ```
 
@@ -61,8 +62,11 @@ Strongly typed runtimes such as Java cannot read nested objects there. Set
 `propagated_headers_encoding: JSON_STRING` in the `lambda` block and each field
 is a string holding the JSON object (`json.loads()` it in Python).
 
-The AWS docs leave two details open; here, header names are spelled as in the
-allowlist, and the values of a repeated query parameter are joined with commas.
+Names are spelled as the client sent them, whatever the case in the allowlist, so
+compare them case-insensitively. Of a repeated header or query parameter you get
+the first. The whole client context may be at most 3583 bytes; longer values fail
+the call before your function runs. See
+[aws-observed-behavior.md](aws-observed-behavior.md#header-and-query-parameter-propagation).
 
 Outside HTTP (`lcgw invoke`) there is no request, so the fields are absent.
 The gateway keeps the values out of its own logs and history, but whatever the
@@ -123,10 +127,13 @@ Async handlers (`async def handler(event, context)`) are supported.
 
 | Handler returns | MCP tool result |
 |---|---|
-| `dict` | text = JSON, plus structured content |
-| `str` | text content |
-| `list` / number / bool / `None` | text = JSON |
+| a `dict` whose `content` is a list | that dict as the MCP result: content blocks, `structuredContent`, `isError`, `_meta` |
+| anything else | text = compact JSON. A `str` keeps its quotes: `"plain"` |
 | (raises) | tool error (`isError`) carrying the Lambda error envelope |
+
+Results have no structured content unless the handler returns an MCP result with
+`structuredContent`. An MCP result with invalid content blocks is an error here;
+AWS sends it on and the client fails to read it.
 
 ## Errors & logs
 
@@ -135,6 +142,8 @@ A raised exception produces the Lambda error envelope:
 ```json
 {"errorMessage": "...", "errorType": "RuntimeError", "stackTrace": ["..."]}
 ```
+
+A timeout has the `errorType` `Sandbox.Timedout`.
 
 The client gets it as is, or a generic message with
 [`server.exception_level: NONE`](configuration.md#exception_level--error-detail-for-clients-exceptionlevel)

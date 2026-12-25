@@ -427,7 +427,7 @@ class SmithyTarget(Target):
         try:
             payload = op.response(resp.json())
         except ValueError:
-            payload = resp.text  # non-JSON body -> pass through as text
+            payload = {"content": resp.text}  # as for OpenAPI targets
         return ToolOutcome(payload=payload, is_error=False)
 
     async def aclose(self) -> None:

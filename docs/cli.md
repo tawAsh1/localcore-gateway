@@ -57,6 +57,8 @@ lcgw invoke -c examples/config.yaml demo___add --data '{"a":2,"b":40}'
 lcgw invoke -c examples/config.yaml demo/add   --data '{"a":2,"b":40}'   # / also works
 ```
 
+- The arguments go to the tool as they are; only calls through the gateway
+  validate them.
 - Selector: a tool name as printed by `lcgw tools` (`target___tool`), or `target/tool`.
 - `--data`: JSON object of tool arguments (default `{}`).
 - Prints captured Lambda logs to stderr and
@@ -153,8 +155,8 @@ lcgw preflight -c gateway.yaml [--strict]
 | Applies to | `ERROR` | `WARN` |
 |---|---|---|
 | gateway | name not matching `([0-9a-zA-Z][-]?){1,48}` | >100 targets |
-| every target | name not matching `([0-9a-zA-Z][-]?){1,100}` (underscores are NOT allowed, though they pass locally) | `timeout_sec` >900 s (the 15-minute invocation timeout, **not adjustable**) |
-| `lambda` | empty tool description; tool schemas beyond AgentCore's [SchemaDefinition](#lambda-tool-schemas) | >1000 tools; tool names >256 chars; inline tool-schema payload >1 MB |
+| every target | name not matching `([0-9a-zA-Z][-]?){1,100}` (underscores are NOT allowed, though they pass locally) | `timeout_sec` >900 s (the 15-minute invocation timeout, **not adjustable**); >10 names in a `metadata_configuration` list |
+| `lambda` | empty tool description; tool schemas beyond AgentCore's [SchemaDefinition](#lambda-tool-schemas) | >1000 tools; tool names >256 chars; inline tool-schema payload >1 MB; a top-level schema type other than `object` |
 | `mcp` (`url` mode) | URL not matching `https://.*` | |
 | `openapi` | no `openapi` version (e.g. Swagger 2.0); an operation without `operationId`; no absolute `https://` URL in the spec's `servers` (`base_url` is a local override and does not count) | a version other than 3.0/3.1; only private server addresses; `oneOf`/`anyOf`/`allOf`, callbacks, links, webhooks, non-default parameter `style`/`explode`, media types other than JSON, XML and form data |
 | `smithy` | model over 10 MB | |
@@ -168,8 +170,7 @@ defaults and may differ per account.
 
 AgentCore's `SchemaDefinition` is a small subset of JSON Schema: `type`
 (required; one of `string`, `number`, `object`, `array`, `boolean`,
-`integer`), `description`, `properties`, `required` and `items`, with
-`object` at the top level. The local gateway accepts any JSON Schema, so
+`integer`), `description`, `properties`, `required` and `items`. The local gateway accepts any JSON Schema, so
 `enum`, `default`, `additionalProperties`, `anyOf`, `$ref` or
 `type: [string, "null"]` work here and fail to deploy. Findings name the
 exact paths, grouped per tool:

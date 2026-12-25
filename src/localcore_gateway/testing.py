@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import socket
 import threading
 import time
@@ -90,10 +91,11 @@ def serve_gateway(config: GatewayConfig | dict[str, Any] | str | Path) -> Iterat
 
     # Lazy: pulls the whole gateway stack, keep `import localcore_gateway.testing` light.
     from localcore_gateway.app import build_app
+    from localcore_gateway.request_context import HTTP_PROTOCOL
 
     app, _mcp, targets = build_app(cfg)
     port = free_port()
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, http=HTTP_PROTOCOL, log_level="warning"))
 
     async def _run() -> None:
         try:
@@ -118,8 +120,9 @@ def call_tool(url: str, name: str, arguments: dict[str, Any] | None = None) -> A
     """One-shot tool call against a running gateway; returns the payload.
 
     Synchronous (runs its own event loop; call from plain sync tests).
-    Returns the structured content when present, else the joined text
-    content. A tool error raises ``fastmcp.exceptions.ToolError``.
+    Returns the structured content when present, else the text content,
+    parsed if it is JSON: Lambda and OpenAPI targets send what the tool
+    returned as JSON text, like AWS. A tool error raises ``fastmcp.exceptions.ToolError``.
     """
     from fastmcp import Client
 
@@ -128,6 +131,10 @@ def call_tool(url: str, name: str, arguments: dict[str, Any] | None = None) -> A
             res = await c.call_tool(name, arguments or {})
         if res.structured_content is not None:
             return res.structured_content
-        return "".join(getattr(b, "text", "") for b in (res.content or []))
+        text = "".join(getattr(b, "text", "") for b in (res.content or []))
+        try:
+            return json.loads(text)
+        except ValueError:
+            return text
 
     return asyncio.run(_call())
