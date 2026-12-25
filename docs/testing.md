@@ -84,6 +84,14 @@ Notes:
 - The whole admin surface is live too: POST `{gw.base_url}/-/sync`, GET
   `{gw.base_url}/-/invocations` (see [cli.md](cli.md)).
 
+- [Interceptors](configuration.md#interceptor_configurations-interceptorconfigurations)
+  in the config run as in `lcgw serve`. `call_tool` accepts SSE, so with the
+  default `stateless: false` a RESPONSE interceptor gets no `body` for its calls.
+  If the interceptor answers with an HTTP error, `call_tool` raises
+  `httpx.HTTPStatusError`.
+- Interceptor runs are in `/-/invocations` too, as `REQUEST interceptor` and
+  `RESPONSE interceptor`.
+
 ## Catching schema drift
 
 Turn on [contract checks](configuration.md#server-serverconfig) in the test

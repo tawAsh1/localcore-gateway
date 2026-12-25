@@ -61,6 +61,11 @@ is for the *Runtime*, not the Gateway). This fills that gap.
   (AgentCore's `metadataConfiguration`) of client request headers and query
   parameters to send on to the target, and of response headers to return.
   Nothing is forwarded by default.
+- **Interceptors** — Lambda functions around every request and response
+  (AgentCore's `interceptorConfigurations`): check authorization, rewrite
+  requests, add headers for targets, redact responses. Follows what a real
+  gateway does where that differs from AWS's documentation, notably for
+  [streamed results](docs/configuration.md#streaming_mode--response-interceptors-and-sse).
 - **Protocol versions and paging** — `server.supported_versions` (AgentCore's
   `supportedVersions`) limits the MCP versions clients may use, and `tools/list`
   comes in pages of 30, as on AWS.
@@ -222,8 +227,8 @@ tools; the handler branches on `bedrockAgentCoreToolName`.
   Invoke API).
 - AgentCore's builtin semantic tool search (`x_amz_bedrock_agentcore_search`)
   is **not implemented** (intentionally omitted).
-- Gateway interceptors are **not implemented**, so a target's `Authorization`
-  header can only come from its configured outbound auth.
+- Interceptors get no caller identity (`context.identity`), because there is no
+  inbound auth.
 - All four real target types are implemented — **Lambda**, **OpenAPI**,
   **Smithy**, and **MCP-passthrough** — plus the local-only **AWS-gateway
   passthrough** and **mock** targets. Outbound auth (OpenAPI and

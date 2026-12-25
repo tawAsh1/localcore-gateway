@@ -1,0 +1,33 @@
+# Interceptors: Lambda functions around every MCP request and response.
+#
+#   DEMO_TOKEN=demo-token lcgw serve -c examples/interceptors_config.yaml
+#
+#   curl -s http://127.0.0.1:8080/mcp -H 'Content-Type: application/json' \
+#     -H 'Authorization: Bearer demo-token' \
+#     -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"crm___customer","arguments":{}}}'
+#
+# Without the Authorization header it answers 401; with it, the e-mail address
+# is redacted.
+server:
+  # Buffered JSON responses. In streams, RESPONSE interceptors get no tool
+  # results (as measured on AWS), so there is nothing they could redact.
+  stateless: true
+
+interceptor_configurations:
+  - interception_points: [REQUEST]
+    lambda:
+      handler: interceptor_handlers.authorize
+      env: { DEMO_TOKEN: "${DEMO_TOKEN}" }
+    input_configuration:
+      pass_request_headers: true      # needed to see Authorization
+  - interception_points: [RESPONSE]
+    lambda:
+      handler: interceptor_handlers.redact
+
+targets:
+  - type: mock
+    name: crm
+    tools:
+      - name: customer
+        description: Look up a customer.
+        response: { name: Taro, email: taro@example.com }

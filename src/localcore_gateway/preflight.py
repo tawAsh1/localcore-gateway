@@ -453,6 +453,28 @@ def _openapi_findings(cfg: GatewayConfig, tc: OpenAPITargetConfig, loc: str) -> 
         )
 
 
+def _interceptor_findings(cfg: GatewayConfig) -> Iterator[Finding]:
+    """The rest of what AWS rejects (number, points, HTTP-only settings) fails when the config is loaded."""
+    for i, interceptor in enumerate(cfg.interceptor_configurations):
+        loc = f"interceptor_configurations[{i}]"
+        timeout = interceptor.lambda_.timeout_sec
+        if timeout > _MAX_TIMEOUT_SEC:
+            yield Finding(
+                "WARN",
+                f"{loc}.lambda.timeout_sec",
+                f"{timeout:g}s exceeds Lambda's maximum timeout of {_MAX_TIMEOUT_SEC:g}s",
+            )
+        if "RESPONSE" in interceptor.interception_points and not cfg.server.stateless:
+            local = "" if interceptor.streaming_mode == "measured" else " (`streaming_mode: documented` is local-only)"
+            yield Finding(
+                "NOTICE",
+                loc,
+                "on a gateway with response streaming, AWS was measured to give a RESPONSE interceptor no body for "
+                "streamed tools/call results and to ignore the body it returns, against its documentation: "
+                f"do not rely on it for redaction there{local}",
+            )
+
+
 def preflight(cfg: GatewayConfig) -> list[Finding]:
     """All findings for ``cfg``, config-only (no targets are constructed)."""
     findings: list[Finding] = []
@@ -487,6 +509,8 @@ def preflight(cfg: GatewayConfig) -> list[Finding]:
                 "supportedVersions accepts 2025-03-26 only",
             )
         )
+
+    findings.extend(_interceptor_findings(cfg))
 
     if len(cfg.targets) > _MAX_TARGETS_PER_GATEWAY:
         findings.append(

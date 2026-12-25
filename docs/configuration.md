@@ -27,6 +27,7 @@ files it references (`spec_file`, `tool_schema_file`, `env_file`).
 | Key | Type | Default | Notes |
 |---|---|---|---|
 | `server` | object | see below | HTTP server / MCP endpoint |
+| `interceptor_configurations` | list | `[]` | Lambda functions run on every request and response ([below](#interceptor_configurations-interceptorconfigurations)) |
 | `targets` | list | `[]` | gateway targets; each is `type: lambda`, `type: openapi`, `type: smithy`, `type: mcp`, `type: aws-gateway`, or `type: mock` (mixable) |
 
 ## `server` (`ServerConfig`)
@@ -683,6 +684,96 @@ Propagated values can be secrets. The gateway keeps them out of its logs and
 the invocation history, and hides the query string of the MCP endpoint in the
 access log. A tool's own result or log output is recorded as usual, even if it
 repeats them.
+
+## `interceptor_configurations` (`interceptorConfigurations`)
+
+Lambda functions that see, and can change or answer, every MCP request before
+the gateway handles it (`REQUEST`) and every response before the client gets it
+(`RESPONSE`): AgentCore's
+[gateway interceptors](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-interceptors-types.html).
+[lambda-handlers.md](lambda-handlers.md#interceptor-functions) describes the
+functions, [`examples/interceptors_config.yaml`](../examples/interceptors_config.yaml)
+is a runnable example.
+
+```yaml
+interceptor_configurations:
+  - interception_points: [REQUEST]
+    lambda: { handler: interceptors.authorize }
+    input_configuration: { pass_request_headers: true }
+  - interception_points: [RESPONSE]
+    lambda: { handler: interceptors.redact, timeout_sec: 60 }
+```
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `interception_points` | list of `REQUEST`, `RESPONSE` | required | one function can serve both |
+| `lambda` | object | required | the function, [configured like a target's](#lambda-lambdafunctionconfig), on any backend. `propagated_headers_encoding` has no effect |
+| `input_configuration.pass_request_headers` | bool | `false` | pass the client's request headers, **credentials included**, to the function. Required if `input_configuration` is present, as on AWS |
+| `streaming_mode` | `measured` \| `documented` | `measured` | RESPONSE interception of SSE streams, see below. Local-only |
+
+At most one interceptor per interception point, so at most two entries. Unknown
+keys are errors, and so are AWS's settings for HTTP and inference targets
+(`responseInterceptionMode`, `responseStreamingConfiguration`,
+`payloadFilter`): this gateway has no such targets.
+
+- Interceptors run for every POST to the MCP endpoint whose body is JSON:
+  `initialize`, notifications and requests the gateway then refuses included.
+  They do not run for GET and DELETE.
+- They **fail closed**. If the function raises, times out or returns something
+  unusable, the client gets HTTP 500 with an error whose detail depends on
+  [`exception_level`](#exception_level--error-detail-for-clients-exceptionlevel).
+- The only time limit is the function's own `timeout_sec` (default 30).
+- With the `native` backend a function handles one request at a time, so a slow
+  interceptor holds up all clients. AWS runs several at once.
+- Every run appears in the log and in `lcgw tail` as `REQUEST interceptor` or
+  `RESPONSE interceptor`. Header values are left out, and the `Authorization`
+  values of the client and the interceptor are blanked in what the function
+  prints. Other values it prints are recorded as usual.
+- `lcgw invoke` calls a target directly, without interceptors.
+
+### Headers for targets
+
+A REQUEST interceptor can return request headers. Those in a target's
+`allowed_request_headers` reach it, and win over the client's.
+
+`Authorization` reaches every target without being listed. It **replaces the
+target's own**: a bearer token, an API key sent in that header, a static header.
+With SigV4 auth the request goes out unsigned with the interceptor's value, which
+AWS services reject; a real gateway fails there too. An API key in another
+header or in the query is still sent. A function that returns the client's
+headers unchanged therefore sends the client's credentials to the target.
+
+MCP targets get these headers with `tools/call`, `prompts/get` and
+`resources/read` only, like all
+[propagated values](#metadata_configuration-metadataconfiguration). The upstream
+has to accept `initialize` and discovery without them.
+
+### `streaming_mode` — RESPONSE interceptors and SSE
+
+> **AWS's documentation and behavior differ.** The documentation says the
+> function gets the body of each event and can replace it. A real gateway passed
+> **no `body`** and ignored the one returned, so an interceptor that redacts
+> results does nothing for streamed ones, or fails with a `KeyError`.
+
+This concerns tool results sent as an SSE stream: `stateless: false` (the
+default) and a client that accepts `text/event-stream`, as MCP SDK clients do.
+Everything else, failed tool calls and `tools/list` included, is answered as JSON
+when there is a RESPONSE interceptor, and gives the function the body.
+
+- `measured` (default): the function gets `isStreamingResponse: true`, `headers`
+  and `statusCode`. It can change the status code and allowlisted headers, or
+  block the result by raising. A returned body is ignored with a WARNING.
+- `documented`: it also gets the `body` of each event and can replace it. Use
+  this to try a function against the documentation; do not expect it to work on
+  a real gateway.
+
+In both modes the function runs once per message with a JSON-RPC `id`: the
+result, and elicitation or sampling requests before it. Headers and status code
+come with the first one only, and can only be changed until something has been
+sent. Progress and log messages pass through at once.
+
+To redact tool results reliably, set `stateless: true` here and turn response
+streaming off on AWS.
 
 ## A tool (`ToolSpec`)
 
