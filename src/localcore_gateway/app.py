@@ -24,9 +24,11 @@ import json
 import os
 from typing import Any
 
+from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
+from localcore_gateway.accept import AcceptCompatMiddleware
 from localcore_gateway.config import GatewayConfig, load_config
 from localcore_gateway.gateway import build_gateway, sync_targets
 from localcore_gateway.history import InvocationLog
@@ -70,6 +72,8 @@ def build_app(cfg: GatewayConfig) -> tuple[Any, Any, list[Any]]:
         path=cfg.server.path,
         json_response=cfg.server.stateless,
         stateless_http=cfg.server.stateless,
+        # Like AWS, serve any Accept header; the SDK alone answers 406.
+        middleware=[Middleware(AcceptCompatMiddleware, path=cfg.server.path)],
     )
     return app, mcp, targets
 

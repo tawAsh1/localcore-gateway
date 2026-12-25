@@ -72,6 +72,43 @@ Most MCP clients accept a Streamable HTTP server entry:
 }
 ```
 
+## Raw HTTP: the `Accept` header
+
+MCP client libraries set `Accept` for you. If you send the HTTP requests
+yourself, `Accept` picks the form of the response to a POST, following
+[the AWS rule](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-mcp-streaming.html):
+
+| `Accept` on the POST | Response |
+|---|---|
+| lists `text/event-stream` (alone or with `application/json`) | SSE stream: progress and log events as they happen, then the result |
+| `application/json` | one JSON body once the call completes; progress and log events are dropped |
+| `*/*` (what `curl` and Python `requests` send by default), missing, or anything else | same as `application/json` |
+
+The last row is **inferred**: the AWS docs say a request that does not accept
+`text/event-stream` gets a single JSON response, but do not mention wildcards
+or a missing header explicitly.
+
+```bash
+curl -si http://127.0.0.1:8080/mcp \
+  -H 'Content-Type: application/json' -H 'Accept: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"0"}}}'
+```
+
+Send the returned `Mcp-Session-Id` header with every later request.
+
+With `server.stateless: true` every response is a single JSON body, whatever
+`Accept` says.
+
+**Elicitation and sampling need `text/event-stream`.** Without it, the upstream
+server's request cannot reach the client, so the gateway refuses it at once
+with a JSON-RPC error ("... cannot reach the client: its request did not accept
+text/event-stream"). The tool can handle that error; otherwise the
+call returns a tool error (`isError: true`). The AWS docs do not say what the
+real gateway does in this case.
+
+A GET on the endpoint (the server-to-client stream) only serves SSE and still
+requires `Accept: text/event-stream`.
+
 ## Tool discovery
 
 `tools/list` returns the aggregated catalog (all `<target>___<tool>` names
