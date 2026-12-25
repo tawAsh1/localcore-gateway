@@ -203,7 +203,7 @@ async def test_lower_resource_priority_wins():
         try:
             async with Client(mcp) as c:
                 out = await c.read_resource("shared://doc")
-            assert out[0].text == "from-b"  # priority 10 beats the default 100
+            assert out[0].text == "from-b"  # priority 10 beats the default 1000
         finally:
             for t in targets:
                 await t.aclose()

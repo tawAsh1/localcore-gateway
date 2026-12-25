@@ -30,7 +30,8 @@ LambdaTarget
 LambdaInvoker  ──┬── native  (subprocess worker per target, no Docker)
                  └── sam     (sam local start-lambda → real Lambda runtime)
    ▼
-return value  →  MCP tool result   (errors → MCP isError / ToolError)
+return value  →  MCP tool result   (errors → MCP isError / ToolError;
+                                    MCP targets → upstream result verbatim)
 ```
 
 ## AgentCore contract mapping
@@ -47,7 +48,9 @@ return value  →  MCP tool result   (errors → MCP isError / ToolError)
 | `x_amz_bedrock_agentcore_search` | **not implemented** (intentionally omitted) |
 | `SynchronizeGatewayTargets` (`PUT /gateways/{id}/synchronize`, 202 + async) | `POST /-/sync` / `lcgw sync` — **synchronous**, returns the per-target diff directly |
 | MCP targets: prompts + resources indexed (`prompts/list`, `resources/list`, `resources/templates/list`); prompt naming `target___prompt`; resource URIs as-is with `resourcePriority` routing | same: `MCPTarget` discovery + `gateway._resource_owner_map`; `prompts/get` / `resources/read` proxied live to the upstream |
+| MCP targets: tool metadata and results as the upstream sent them | `ToolDef` carries `title` / `annotations` / `icons` / `_meta`; `ToolOutcome.mcp_result` carries the raw result, which `GatewayTool` prefers over `payload` |
 | MCP targets: progress + logging notifications forwarded; elicitation + sampling passed through to the client | `MCPTarget` re-emits via the caller's server Context (`report_progress` / `log`) and relays elicitation (form mode) / sampling via `ctx.session` — needs the default session/SSE mode |
+| MCP targets: URL elicitation as JSON-RPC error `-32042`, first URL elicitation only, generic error message | `ToolOutcome.url_elicitation`, re-raised by `GatewayTool` as a protocol error |
 | Smithy targets: Smithy 2.0 JSON AST, restJson1 only, 10 MB cap, operation shape name as the tool name | `SmithyTarget`: same constraints enforced at build; any restJson1 model accepted locally (AWS restricts to AWS services); `base_url` required (no endpoint rule sets) |
 
 Forward note: the MCP spec's
@@ -154,6 +157,7 @@ a separate API, so it has no wire-level analog.
   and `resources/read` passthroughs are not recorded.
 - Sessions are the MCP SDK's in-memory ones: no per-user scoping and no
   1-hour timeout emulation (AWS scopes sessions per authenticated user).
-  URL-mode elicitation passthrough is unsupported; with concurrent calls
-  through one MCP target, upstream log/elicitation/sampling traffic routes
-  to the most recent in-flight caller.
+  URL-mode `elicitation/create` passthrough is unsupported (the `-32042`
+  error form is forwarded); with concurrent calls through one MCP target,
+  upstream log/elicitation/sampling traffic routes to the most recent
+  in-flight caller.

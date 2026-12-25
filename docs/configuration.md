@@ -186,11 +186,26 @@ Exactly one of `url` / `command` is required.
 | `cwd` | string | – | subprocess working directory (`command` mode only), relative to the config dir; **defaults to the config dir** |
 | `timeout_sec` | float | `30.0` | per-request timeout |
 | `tools` | list[string] | `[]` | optional allowlist of upstream tool names to expose; unlisted tools are hidden. A name not found on the upstream server is a config-time error. **Tools only** — prompts/resources are never filtered |
-| `resource_priority` | int | `100` | AgentCore `resourcePriority` analog: when several targets expose the same resource URI, the **lowest** value serves it (below) |
+| `resource_priority` | int (0–1000) | `1000` | AgentCore `resourcePriority` analog (same range and default): when several targets expose the same resource URI, the **lowest** value serves it (below) |
 
 Validation rejects mixed-mode fields rather than silently ignoring them:
 `headers` / `auth` require `url` (stdio has no HTTP headers/auth); `env` /
 `env_file` / `cwd` require `command` (not applicable to `url`).
+
+### Tool metadata & results
+
+Both pass through as the upstream sent them:
+
+- **Catalog:** each tool's `title`, `annotations`, `icons` and `_meta` are
+  exposed along with its description and schemas; a change to any of them
+  counts as `updated` on `lcgw sync`.
+- **Results:** every content block (text, image, audio, embedded resource,
+  resource link) in order, `structuredContent`, `_meta` and `isError`. For
+  tools with an output schema the gateway adds its own `lcgw` key to `_meta`.
+  `lcgw invoke` and `lcgw tail` show a reduced view: the structured content,
+  else the joined text.
+- Errors the gateway itself raises (upstream unreachable, timeout, contract
+  violation) are still a JSON `{"errorMessage", "errorType"}` text block.
 
 ### Prompts & resources passthrough
 
@@ -210,9 +225,10 @@ to the upstream over the same persistent session as tools.
   `resource_priority` serves it, per AWS's documented `resourcePriority`
   routing
   ([resources/read](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-using-mcp-resources-read.html)).
-  AWS documents no default value (we use `100`) and no tie-break (we serve
-  the first target in config order and log a WARNING). Ownership is
-  re-evaluated on `lcgw sync`.
+  Range (0–1000) and default (1000, i.e. last) are
+  [AWS's](https://docs.aws.amazon.com/bedrock-agentcore-control/latest/APIReference/API_McpServerTargetConfiguration.html).
+  AWS documents no tie-break (we serve the first target in config order and
+  log a WARNING). Ownership is re-evaluated on `lcgw sync`.
 - **Caution (from AWS's docs, and true here too):** resource URIs come from
   the downstream server unvalidated — don't auto-fetch untrusted URIs, they
   can point anywhere (SSRF).
@@ -240,7 +256,12 @@ tool call, not just the result:
   ([elicitation](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-mcp-elicitation.html)):
   a downstream server's form-mode elicitation request travels up to YOUR
   client (raw `requestedSchema`, forwarded 1:1) and the answer back down.
-  **URL-mode elicitation is not supported** (documented limitation).
+  URL mode works in its error form: when the upstream fails the call with
+  JSON-RPC error `-32042` (URL elicitation required), your client gets that
+  error with the URL, elicitation ID and the elicitation's `message`. As on
+  AWS, only the first URL elicitation is forwarded and the error's own
+  message is replaced by a generic one. **URL-mode `elicitation/create`
+  requests are not supported** (documented limitation).
 - **Sampling**
   ([sampling](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-mcp-sampling.html)):
   a downstream `sampling/createMessage` request is relayed to your client's
@@ -248,11 +269,12 @@ tool call, not just the result:
 
 These need the default session/SSE serving mode (`server.stateless: false`,
 above): in stateless mode notifications are buffered away and
-elicitation/sampling requests fail with a "requires sessions" error. Outside
-a gateway request (`lcgw invoke`, direct target calls) notifications are
-dropped silently. With **concurrent** calls through one target, upstream
-log/elicitation/sampling traffic routes to the most recent in-flight caller
-(a local simplification; the real gateway scopes by user session).
+elicitation/sampling requests fail with a "requires sessions" error (the
+`-32042` error works in both modes). Outside a gateway request (`lcgw
+invoke`, direct target calls) notifications are dropped silently. With
+**concurrent** calls through one target, upstream log/elicitation/sampling
+traffic routes to the most recent in-flight caller (a local simplification;
+the real gateway scopes by user session).
 
 ### `auth` (`OpenAPIAuthConfig`) — outbound, `url` mode only
 
@@ -322,7 +344,7 @@ as `mcp` targets (above).
 | `auth` | object | `{type: none}` | `bearer` or `sigv4` (below) |
 | `timeout_sec` | float | `30.0` | per-request timeout |
 | `tools` | list[string] | `[]` | optional allowlist of remote tool names (already-prefixed form). Tools only — prompts/resources are never filtered |
-| `resource_priority` | int | `100` | same semantics as on `mcp` targets |
+| `resource_priority` | int (0–1000) | `1000` | same semantics as on `mcp` targets |
 
 Everything else (eager discovery of tools/prompts/resources, one persistent
 re-opened session, `lcgw sync` re-discovery, error mapping) behaves exactly
