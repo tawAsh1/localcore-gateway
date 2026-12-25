@@ -26,10 +26,13 @@ from typing import Any, Literal
 
 import jsonschema
 from fastmcp import FastMCP
-from fastmcp.exceptions import ToolError
+from fastmcp.exceptions import FastMCPError, ToolError
 from fastmcp.prompts import Message, Prompt, PromptArgument, PromptResult
 from fastmcp.resources import Resource, ResourceContent, ResourceResult, ResourceTemplate
 from fastmcp.tools import Tool, ToolResult
+from mcp.shared.exceptions import UrlElicitationRequiredError
+from mcp.types import ElicitRequestURLParams
+from mcp.types import Tool as MCPTool
 from pydantic.json_schema import SkipJsonSchema
 from referencing.exceptions import Unresolvable
 
@@ -74,12 +77,38 @@ def _violation(instance: Any, schema: dict[str, Any], what: str) -> str | None:
     return None
 
 
+class _UrlElicitationError(FastMCPError, UrlElicitationRequiredError):
+    """JSON-RPC error -32042 that survives fastmcp's tool error handling.
+
+    fastmcp rewraps every exception but its own as a ToolError, and the MCP
+    SDK turns every exception but UrlElicitationRequiredError into an isError
+    result; being both reaches the client as the protocol error.
+    """
+
+    def __init__(self, elicitation: ElicitRequestURLParams) -> None:
+        # The SDK's default message, not the upstream's: AWS also replaces it
+        # with a generic one (its exact wording is undocumented).
+        UrlElicitationRequiredError.__init__(self, [elicitation])
+        self.log_level = logging.INFO  # read by fastmcp; a normal flow, not a failure
+
+
 class GatewayTool(Tool):
     """A FastMCP tool with an explicit JSON Schema and a custom dispatcher."""
 
     dispatch: SkipJsonSchema[Callable[[dict[str, Any]], Any]]
     history: SkipJsonSchema[Any]  # InvocationLog (Any: pydantic can't schema it)
     contract_checks: SkipJsonSchema[str] = "off"  # server.contract_checks
+    # The upstream tool's `_meta`. Deliberately not Tool.meta: fastmcp acts on
+    # keys in there (`fastmcp`, `ui`), and this is another server's data.
+    upstream_meta: SkipJsonSchema[dict[str, Any] | None] = None
+
+    def get_meta(self) -> dict[str, Any]:
+        return dict(self.upstream_meta) if self.upstream_meta is not None else super().get_meta()
+
+    def to_mcp_tool(self, **overrides: Any) -> MCPTool:
+        # fastmcp would fill a missing title from annotations.title.
+        overrides.setdefault("title", self.title)
+        return super().to_mcp_tool(**overrides)
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
         checks = self.contract_checks
@@ -118,7 +147,9 @@ class GatewayTool(Tool):
             contract_violation=violation,
         )
         log.info("%s %s in %.0f ms", self.name, "ERROR" if outcome.is_error else "OK", duration_ms)
-        if outcome.is_error:
+        if outcome.url_elicitation is not None:
+            raise _UrlElicitationError(outcome.url_elicitation)
+        if outcome.is_error and outcome.mcp_result is None:
             raise ToolError(
                 json.dumps(outcome.payload, ensure_ascii=False, default=str)
                 if not isinstance(outcome.payload, str)
@@ -131,6 +162,13 @@ class GatewayTool(Tool):
         # validation, so bypass whenever an output schema is advertised and
         # let `server.contract_checks` be the single, opt-in gate.
         meta = {"lcgw": {"contractChecks": checks}} if self.output_schema is not None else None
+        if (res := outcome.mcp_result) is not None:
+            return ToolResult(
+                content=res.content,
+                structured_content=res.structuredContent,
+                meta={**(res.meta or {}), **(meta or {})} or None,
+                is_error=res.isError,
+            )
         return _to_tool_result(outcome.payload, meta=meta)
 
 
@@ -166,6 +204,10 @@ def _make_gateway_tool(
         dispatch=_make_dispatch(target, td.name),
         history=history,
         contract_checks=contract_checks,
+        title=td.title,
+        annotations=td.annotations,
+        icons=td.icons,
+        upstream_meta=td.meta,
         **kw,
     )
 
@@ -426,14 +468,7 @@ async def _resync_target(  # one reconciliation pass, three catalogs
         return None
 
     new = {td.name: td for td in fresh}
-    added = sorted(set(new) - set(old))
-    removed = sorted(set(old) - set(new))
-    updated = sorted(
-        n
-        for n in set(new) & set(old)
-        if (old[n].description, old[n].input_schema, old[n].output_schema)
-        != (new[n].description, new[n].input_schema, new[n].output_schema)
-    )
+    added, removed, updated = _diff(old, new)
     new_prompts = {p.name: p for p in target.list_prompts()}
     p_added, p_removed, p_updated = _diff(old_prompts, new_prompts)
 

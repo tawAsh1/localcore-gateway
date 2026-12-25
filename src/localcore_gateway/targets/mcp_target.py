@@ -35,11 +35,17 @@ session, opened lazily on the first call and re-opened if the upstream
 session died (``Client.is_connected()`` goes false once its background
 session task unwinds -- upstream restart, dropped connection).
 
+Tool results travel on verbatim (every content block, ``structuredContent``,
+``_meta``, ``isError``), as does the descriptive tool metadata (``title``,
+``annotations``, ``icons``, ``_meta``).
+
 Mid-call passthrough, matching the real gateway (see gateway-mcp-progress /
 -logging / -elicitation / -sampling in the devguide): upstream progress and
 logging notifications re-emit to the calling client as they arrive, and
 upstream elicitation (form mode) and sampling requests are relayed to OUR
-caller, the answer travelling back down. These only stream in the default
+caller, the answer travelling back down. An upstream that instead fails the
+call with a URL elicitation (JSON-RPC error -32042) has that error forwarded,
+in any serving mode. The mid-call flows only stream in the default
 session/SSE serving mode (``server.stateless: false``); elicitation/sampling
 are rejected in stateless mode, and outside a gateway request (``lcgw
 invoke``, direct target calls) notifications are dropped silently.
@@ -57,7 +63,14 @@ from fastmcp.client.elicitation import ElicitResult
 from fastmcp.client.transports import ClientTransport, StdioTransport, StreamableHttpTransport
 from fastmcp.server.dependencies import get_context
 from mcp.shared.exceptions import McpError
-from mcp.types import METHOD_NOT_FOUND, ElicitRequestFormParams
+from mcp.types import (
+    METHOD_NOT_FOUND,
+    URL_ELICITATION_REQUIRED,
+    ElicitRequestFormParams,
+    ElicitRequestURLParams,
+    ErrorData,
+)
+from pydantic import ValidationError
 
 from localcore_gateway.config import GatewayConfig, MCPTargetConfig
 from localcore_gateway.targets.base import PromptDef, ResourceDef, Target, ToolDef, ToolOutcome
@@ -95,6 +108,25 @@ async def _tolerate_unimplemented(coro: Any) -> list[Any]:
         if exc.error.code == METHOD_NOT_FOUND:
             return []
         raise
+
+
+def _first_url_elicitation(error: ErrorData) -> ElicitRequestURLParams | None:
+    """The URL elicitation a -32042 error asks for; None for anything else.
+
+    AWS forwards only the first one, reduced to its URL, elicitation ID and
+    message. Malformed entries are skipped: without a URL there is nothing
+    for the client to act on.
+    """
+    if error.code != URL_ELICITATION_REQUIRED or not isinstance(error.data, dict):
+        return None
+    entries = error.data.get("elicitations")
+    for entry in entries if isinstance(entries, list) else []:
+        try:
+            e = ElicitRequestURLParams.model_validate(entry)
+        except ValidationError:
+            continue
+        return ElicitRequestURLParams(message=e.message, url=e.url, elicitationId=e.elicitationId)
+    return None
 
 
 @dataclass
@@ -173,6 +205,10 @@ class MCPTarget(Target):
                     description=t.description or "",
                     input_schema=t.inputSchema,
                     output_schema=t.outputSchema,
+                    title=t.title,
+                    annotations=t.annotations,
+                    icons=t.icons,
+                    meta=t.meta,
                 )
                 for t in await client.list_tools()
             ]
@@ -299,7 +335,8 @@ class MCPTarget(Target):
         """Upstream elicitation request -> our caller, answer travels back."""
         ctx = self._interactive_caller("elicitation")
         if not isinstance(params, ElicitRequestFormParams):
-            # URL-mode elicitation: documented limitation (form mode only).
+            # URL-mode elicitation REQUESTS: documented limitation (the
+            # -32042 error form is forwarded, see call_tool).
             # RuntimeError (not TypeError): an unsupported-feature condition
             # surfaced to the downstream server, not a coding bug.
             raise RuntimeError("URL-mode elicitation passthrough is not supported")  # noqa: TRY004
@@ -355,10 +392,11 @@ class MCPTarget(Target):
             # ToolOutcome.
             res = await client.call_tool_mcp(tool_name, arguments, progress_handler=progress_handler)
         except Exception as exc:  # noqa: BLE001  # any failure -> tool error
-            return ToolOutcome(
-                payload={"errorMessage": str(exc), "errorType": type(exc).__name__},
-                is_error=True,
-            )
+            payload: dict[str, Any] = {"errorMessage": str(exc), "errorType": type(exc).__name__}
+            elicitation = _first_url_elicitation(exc.error) if isinstance(exc, McpError) else None
+            if elicitation is not None:
+                payload["elicitation"] = elicitation.model_dump(by_alias=True, exclude_none=True)
+            return ToolOutcome(payload=payload, is_error=True, url_elicitation=elicitation)
         finally:
             if ctx is not None:
                 self._callers.remove(ctx)
@@ -367,11 +405,12 @@ class MCPTarget(Target):
             return ToolOutcome(
                 payload={"errorMessage": text or f"tool {tool_name!r} returned an error", "errorType": "ToolError"},
                 is_error=True,
+                mcp_result=res,
             )
         payload = res.structuredContent
         if payload is None:
             payload = "".join(getattr(b, "text", "") for b in (res.content or []))
-        return ToolOutcome(payload=payload, is_error=False)
+        return ToolOutcome(payload=payload, is_error=False, mcp_result=res)
 
     async def get_prompt(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
         """``prompts/get``, proxied live to the upstream (AgentCore behavior)."""
