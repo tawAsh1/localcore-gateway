@@ -7,12 +7,14 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sys
 import time
 from pathlib import Path
 
 from localcore_gateway.config import GatewayConfig, load_config
-from localcore_gateway.gateway import NAME_SEP, build_targets
+from localcore_gateway.gateway import NAME_SEP, build_targets, full_name
+from localcore_gateway.targets.base import Target
 
 
 def _setup_logging() -> None:
@@ -80,6 +82,7 @@ def _cmd_dev(args: argparse.Namespace) -> int:
         port=cfg.server.port,
         reload=True,
         reload_dirs=sorted(reload_dirs),
+        reload_includes=["*.py", Path(args.config).name],  # uvicorn watches only *.py by default
         log_level="info",
     )
     return 0
@@ -90,7 +93,7 @@ def _cmd_tools(args: argparse.Namespace) -> int:
     targets = build_targets(cfg)
     out = [
         {
-            "name": f"{t.name}{NAME_SEP}{td.name}",
+            "name": full_name(t, td.name),
             "description": td.description,
             "inputSchema": td.input_schema,
             # Only when declared (optional, mirrors MCP / AgentCore).
@@ -103,23 +106,33 @@ def _cmd_tools(args: argparse.Namespace) -> int:
     return 0
 
 
+def _select_tool(selector: str, targets: list[Target]) -> tuple[Target | None, str, str]:
+    """``target___tool`` / ``target/tool`` / an advertised name -> (target, target name, tool)."""
+    # Advertised names first: aws-gateway tools carry no local target prefix.
+    for t in targets:
+        for td in t.list_tools():
+            if selector == full_name(t, td.name):
+                return t, t.name, td.name
+    # Split at the first separator only: tool names may themselves contain either.
+    tname, tool = (*re.split(f"{NAME_SEP}|/", selector, maxsplit=1), "")[:2]
+    return next((t for t in targets if t.name == tname), None), tname, tool
+
+
 def _cmd_invoke(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
-    targets = {t.name: t for t in build_targets(cfg)}
+    targets = build_targets(cfg)
 
-    sel = args.selector.replace("/", NAME_SEP)
-    if NAME_SEP not in sel:
+    target, tname, tool = _select_tool(args.selector, targets)
+    if not tool:
         print(f"selector must be 'target{NAME_SEP}tool'", file=sys.stderr)
         return 2
-    tname, tool = sel.split(NAME_SEP, 1)
-    if tname not in targets:
-        print(f"unknown target {tname!r}; have {list(targets)}", file=sys.stderr)
+    if target is None:
+        print(f"unknown target {tname!r}; have {[t.name for t in targets]}", file=sys.stderr)
         return 2
 
     arguments = json.loads(args.data) if args.data else {}
 
     async def _run() -> int:
-        target = targets[tname]
         try:
             outcome = await target.call_tool(tool, arguments)
         finally:

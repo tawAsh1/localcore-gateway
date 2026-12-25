@@ -431,9 +431,9 @@ streaming members are rejected per operation at build time — loudly, not
 skipped.
 
 **Invocation (restJson1 bindings):** `httpLabel` members interpolate the URI
-path, `httpQuery`/`httpQueryParams` become query params, `httpHeader`
+path, `httpQuery`/`httpQueryParams` become query params, `httpHeader` / `httpPrefixHeaders`
 headers, `httpPayload` the raw body, and every unbound member goes into the
-JSON request body. Non-2xx responses map to the standard error envelope.
+JSON request body (`jsonName` respected, both ways). Non-2xx responses map to the standard error envelope.
 Static for `lcgw sync` purposes (the model is config; restart to re-read).
 
 ### `auth` (`SmithyAuthConfig`)

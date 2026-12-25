@@ -20,14 +20,16 @@ documented simplification.
 Invocation is httpx (like OpenAPI targets), applying the restJson1 bindings:
 ``httpLabel`` members interpolate the URI path, ``httpQuery`` /
 ``httpQueryParams`` become query params, ``httpHeader`` headers,
-``httpPayload`` the raw body, and every unbound member lands in the JSON
-request body. Non-2xx responses map to the standard error envelope.
+(``httpPrefixHeaders`` a group of them), ``httpPayload`` the raw body, and every unbound member lands in the JSON
+request body (``jsonName`` respected, both ways). Non-2xx responses map to the standard error envelope.
 """
 
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
+from urllib.parse import parse_qsl, quote
 
 import httpx
 
@@ -202,6 +204,26 @@ class _Model:
             out["description"] = doc
         return out
 
+    def rename(self, shape_id: str, value: Any, *, to_wire: bool) -> Any:
+        """Translate structure keys between member names and their ``jsonName``s."""
+        shape = self.shapes.get(shape_id) or {}
+        kind = shape.get("type")
+        if kind == "structure" and isinstance(value, dict):
+            names: dict[str, tuple[str, str]] = {}
+            for member_name, member in (shape.get("members") or {}).items():
+                wire = (member.get("traits") or {}).get("smithy.api#jsonName", member_name)
+                src, dst = (member_name, wire) if to_wire else (wire, member_name)
+                names[src] = (dst, member["target"])
+            return {
+                names[k][0] if k in names else k: self.rename(names[k][1], v, to_wire=to_wire) if k in names else v
+                for k, v in value.items()
+            }
+        if kind == "list" and isinstance(value, list):
+            return [self.rename(shape["member"]["target"], v, to_wire=to_wire) for v in value]
+        if kind == "map" and isinstance(value, dict):
+            return {k: self.rename(shape["value"]["target"], v, to_wire=to_wire) for k, v in value.items()}
+        return value
+
 
 class _Operation:
     """One restJson1 operation: schema + the HTTP binding plan."""
@@ -230,6 +252,18 @@ class _Operation:
         )
         self.output_schema = model.schema(output_id) if output_id != "smithy.api#Unit" else None
 
+        self._model = model
+        self._input_id = input_id
+        # The shape of the response body: the httpPayload member's, else the whole output.
+        self._body_id = next(
+            (
+                m["target"]
+                for m in model.members(output_id).values()
+                if "smithy.api#httpPayload" in (m.get("traits") or {})
+            ),
+            output_id,
+        )
+
         # Binding plan: member name -> (kind, binding detail).
         self.bindings: dict[str, tuple[str, str]] = {}
         for member_name, member in model.members(input_id).items():
@@ -242,6 +276,8 @@ class _Operation:
                 self.bindings[member_name] = ("query_params", member_name)
             elif "smithy.api#httpHeader" in mtraits:
                 self.bindings[member_name] = ("header", mtraits["smithy.api#httpHeader"])
+            elif "smithy.api#httpPrefixHeaders" in mtraits:
+                self.bindings[member_name] = ("prefix_headers", mtraits["smithy.api#httpPrefixHeaders"])
             elif "smithy.api#httpPayload" in mtraits:
                 self.bindings[member_name] = ("payload", member_name)
             else:
@@ -249,42 +285,60 @@ class _Operation:
 
     def request(self, arguments: dict[str, Any]) -> dict[str, Any]:
         """The httpx request kwargs for ``arguments`` (restJson1 bindings)."""
-        uri = self.uri
-        params: dict[str, Any] = {}
+        # The URI pattern may carry literal query params (`/items?type=2`).
+        path, _, literal_query = self.uri.partition("?")
+        params: dict[str, Any] = dict(parse_qsl(literal_query, keep_blank_values=True))
+        extra_params: dict[str, Any] = {}
+        labels: dict[str, str] = {}
         headers: dict[str, str] = {}
         body: dict[str, Any] = {}
         payload: Any = None
         has_payload = False
 
         for member_name, (kind, detail) in self.bindings.items():
-            if member_name not in arguments:
+            value = arguments.get(member_name)
+            # An explicit null means "absent" for path/query/header bindings.
+            if member_name not in arguments or (value is None and kind not in ("body", "payload")):
                 if kind == "label":
                     raise ValueError(f"missing required path parameter {member_name!r}")
                 continue
-            value = arguments[member_name]
             if kind == "label":
-                text = _param_str(value)
-                uri = uri.replace(f"{{{detail}}}", text).replace(f"{{{detail}+}}", text)
+                labels[detail] = _param_str(value)
             elif kind == "query":
-                params[detail] = _param_str(value) if not isinstance(value, list) else [_param_str(v) for v in value]
+                params[detail] = _query_value(value)
             elif kind == "query_params":
-                params.update({k: _param_str(v) for k, v in dict(value).items()})
+                extra_params.update({k: _query_value(v) for k, v in dict(value).items() if v is not None})
             elif kind == "header":
-                headers[detail] = _param_str(value)
+                headers[detail] = _header_value(value)
+            elif kind == "prefix_headers":
+                headers.update({f"{detail}{k}": _header_value(v) for k, v in dict(value).items() if v is not None})
             elif kind == "payload":
                 payload, has_payload = value, True
             else:
                 body[member_name] = value
 
+        def fill(m: re.Match[str]) -> str:
+            # Percent-encoded; only a greedy label ({name+}) keeps its slashes.
+            return quote(labels[m[1]], safe="/" if m[2] else "") if m[1] in labels else m[0]
+
+        uri = re.sub(r"\{(\w+)(\+?)\}", fill, path)
+        # Explicit httpQuery bindings win over httpQueryParams entries.
+        params = {**extra_params, **params}
         kwargs: dict[str, Any] = {"method": self.method, "url": uri, "params": params, "headers": headers}
         if has_payload:
             if isinstance(payload, str):
                 kwargs["content"] = payload
             else:
-                kwargs["json"] = payload
+                members = self._model.members(self._input_id)
+                target = next(m["target"] for n, m in members.items() if self.bindings[n][0] == "payload")
+                kwargs["json"] = self._model.rename(target, payload, to_wire=True)
         elif body:
-            kwargs["json"] = body
+            kwargs["json"] = self._model.rename(self._input_id, body, to_wire=True)
         return kwargs
+
+    def response(self, body: Any) -> Any:
+        """A JSON response body with ``jsonName`` keys mapped back to member names."""
+        return self._model.rename(self._body_id, body, to_wire=False)
 
 
 def _param_str(value: Any) -> str:
@@ -292,6 +346,20 @@ def _param_str(value: Any) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     return str(value)
+
+
+def _query_value(value: Any) -> str | list[str]:
+    if isinstance(value, list):
+        return [_param_str(v) for v in value if v is not None]
+    return _param_str(value)
+
+
+def _header_value(value: Any) -> str:
+    """Lists are comma-separated; items containing `,` or `"` are quoted."""
+    if not isinstance(value, list):
+        return _param_str(value)
+    items = [_param_str(v) for v in value if v is not None]
+    return ", ".join(json.dumps(i, ensure_ascii=False) if "," in i or '"' in i else i for i in items)
 
 
 class SmithyTarget(Target):
@@ -358,7 +426,7 @@ class SmithyTarget(Target):
                 is_error=True,
             )
         try:
-            payload = resp.json()
+            payload = op.response(resp.json())
         except ValueError:
             payload = resp.text  # non-JSON body -> pass through as text
         return ToolOutcome(payload=payload, is_error=False)

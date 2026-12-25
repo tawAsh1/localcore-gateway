@@ -43,6 +43,7 @@ _IGNORE_DIRS = {
     ".ruff_cache",
 }
 _SPAWN_TIMEOUT_S = 30.0
+_STDERR_TAIL_BYTES = 8192
 # Launched by absolute file path (NOT `-m`): the target's interpreter need not
 # have localcore-gateway installed. _worker.py is stdlib-only and standalone.
 _WORKER_PY = str(Path(__file__).with_name("_worker.py"))
@@ -62,6 +63,13 @@ def _scan_mtime(roots: list[str]) -> float:
             with suppress(OSError):
                 latest = max(latest, py.stat().st_mtime)
     return latest
+
+
+def _close_sock(sock: socket.socket) -> None:
+    # shutdown() first: it wakes a _txn thread still blocked in recv().
+    with suppress(OSError):
+        sock.shutdown(socket.SHUT_RDWR)
+    sock.close()
 
 
 def _child_env(cfg: LambdaFunctionConfig, env_file: str | None) -> dict[str, str]:
@@ -101,8 +109,19 @@ class NativeLambdaInvoker(LambdaInvoker):
         self._proc: asyncio.subprocess.Process | None = None
         self._sock: socket.socket | None = None
         self._mtime = 0.0
+        self._stderr = bytearray()  # tail of the worker's raw stderr
+        self._drain_task: asyncio.Task[None] | None = None
 
-    async def _spawn(self) -> None:
+    async def _drain(self, stream: asyncio.StreamReader, tail: bytearray) -> None:
+        """Keep the stderr pipe empty (a full pipe would block the worker)."""
+        while chunk := await stream.read(65536):
+            tail.extend(chunk)
+            del tail[:-_STDERR_TAIL_BYTES]
+
+    async def _spawn(self) -> str:
+        """Cold-start a worker; returns what the handler module printed at import."""
+        # Before the import, so an edit saved during the cold start still counts as a change.
+        mtime = _scan_mtime(self._roots)
         parent, child = socket.socketpair()
         child.set_inheritable(True)
         try:
@@ -123,13 +142,22 @@ class NativeLambdaInvoker(LambdaInvoker):
         finally:
             child.close()
         parent.setblocking(True)  # used via blocking to_thread txns
+        self._stderr = bytearray()
+        drain = asyncio.create_task(self._drain(proc.stderr, self._stderr))
         init = {"op": "init", "handler": self._cfg.handler, "code_roots": self._roots}
         try:
             resp = await asyncio.wait_for(asyncio.to_thread(self._txn, parent, init), _SPAWN_TIMEOUT_S)
         except TimeoutError:
             resp = None
+        except BaseException:  # cancelled mid cold start: don't leak the worker
+            _close_sock(parent)
+            drain.cancel()
+            with suppress(ProcessLookupError):
+                proc.kill()
+            raise
         if not resp or not resp.get("ok"):
-            parent.close()
+            _close_sock(parent)
+            drain.cancel()
             with suppress(ProcessLookupError):
                 proc.kill()
             await proc.wait()
@@ -138,8 +166,9 @@ class NativeLambdaInvoker(LambdaInvoker):
                 f"handler init failed: {err.get('errorType', 'WorkerStartError')}: "
                 f"{err.get('errorMessage', 'worker did not start')}"
             )
-        self._proc, self._sock = proc, parent
-        self._mtime = _scan_mtime(self._roots)
+        self._proc, self._sock, self._drain_task = proc, parent, drain
+        self._mtime = mtime
+        return resp.get("output", "")
 
     @staticmethod
     def _txn(sock: socket.socket, frame: dict[str, Any]) -> dict[str, Any] | None:
@@ -150,10 +179,26 @@ class NativeLambdaInvoker(LambdaInvoker):
         except (OSError, ConnectionError):
             return None
 
+    def _discard(self) -> None:
+        """Drop the worker without awaiting (safe while being cancelled)."""
+        if self._sock is not None:
+            _close_sock(self._sock)
+            self._sock = None
+        if self._drain_task is not None:
+            self._drain_task.cancel()
+            self._drain_task = None
+        if self._proc is not None:
+            with suppress(ProcessLookupError):
+                self._proc.kill()  # reaped by asyncio's child watcher
+            self._proc = None
+
     async def _kill(self) -> None:
         if self._sock is not None:
-            self._sock.close()
+            _close_sock(self._sock)
             self._sock = None
+        if self._drain_task is not None:
+            self._drain_task.cancel()
+            self._drain_task = None
         if self._proc is not None:
             with suppress(ProcessLookupError):
                 self._proc.terminate()
@@ -166,12 +211,9 @@ class NativeLambdaInvoker(LambdaInvoker):
             self._proc = None
 
     async def _stderr_tail(self) -> str:
-        if self._proc is None or self._proc.stderr is None:
-            return ""
-        with suppress(Exception):
-            data = await asyncio.wait_for(self._proc.stderr.read(), 1.0)
-            return data.decode(errors="replace")[-2000:]
-        return ""
+        if self._drain_task is not None:
+            await asyncio.wait({self._drain_task}, timeout=1.0)  # worker is gone: let it reach EOF
+        return self._stderr.decode(errors="replace")[-2000:]
 
     async def invoke(
         self,
@@ -183,12 +225,13 @@ class NativeLambdaInvoker(LambdaInvoker):
         req_id = str(uuid.uuid4())
         logs: list[str] = []
         async with self._lock:
-            alive = self._proc is not None and self._proc.returncode is None
+            alive = self._sock is not None and self._proc is not None and self._proc.returncode is None
             changed = alive and _scan_mtime(self._roots) > self._mtime
             if not alive or changed:
                 await self._kill()
-                await self._spawn()
+                init_output = await self._spawn()
                 logs.append("INIT_START Runtime Version: python (cold start)")
+                logs.extend(init_output.splitlines())
 
             arn = f"arn:aws:lambda:{cfg.region}:000000000000:function:{cfg.function_name}"
             log_stream = time.strftime("%Y/%m/%d/[$LATEST]") + req_id.replace("-", "")
@@ -226,6 +269,12 @@ class NativeLambdaInvoker(LambdaInvoker):
                 }
                 output = f"{req_id} Task timed out after {cfg.timeout_sec:.2f} seconds\n"
                 await self._kill()  # hard kill (true Lambda termination)
+            except BaseException:
+                # Caller cancelled mid-invoke. The worker still owes a response
+                # on this socket; reusing it would hand that response to the
+                # NEXT invoke, so drop the worker.
+                self._discard()
+                raise
 
             if function_error is None:
                 if resp is None:  # worker crashed
