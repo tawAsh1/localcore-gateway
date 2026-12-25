@@ -35,7 +35,7 @@ from fastmcp.tools import Tool, ToolResult
 from mcp.shared.exceptions import McpError, UrlElicitationRequiredError
 from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, ErrorData
 from mcp.types import Tool as MCPTool
-from pydantic import AnyUrl
+from pydantic import AnyUrl, field_validator
 from pydantic.json_schema import SkipJsonSchema
 from referencing.exceptions import Unresolvable
 
@@ -366,12 +366,21 @@ class GatewayPrompt(Prompt):
             )
 
 
+class _UpstreamContent(ResourceContent):
+    """Resource content whose MIME type stays missing if the upstream sent none."""
+
+    def __init__(self, content: str | bytes, mime_type: str | None) -> None:
+        super().__init__(content, mime_type)
+        self.mime_type = mime_type
+
+    def to_mcp_resource_contents(self, uri: AnyUrl | str) -> mt.TextResourceContents | mt.BlobResourceContents:
+        return super().to_mcp_resource_contents(uri).model_copy(update={"mimeType": self.mime_type})
+
+
 def _to_resource_result(contents: Any) -> ResourceResult:
     """Upstream resources/read contents -> a fastmcp ResourceResult, verbatim."""
     items = [
-        ResourceContent(c.text, mime_type=c.mimeType)
-        if hasattr(c, "text")
-        else ResourceContent(base64.b64decode(c.blob), mime_type=c.mimeType)
+        _UpstreamContent(c.text if hasattr(c, "text") else base64.b64decode(c.blob), mime_type=c.mimeType)
         for c in contents
     ]
     return ResourceResult(items)
@@ -382,6 +391,12 @@ class GatewayResource(Resource):
 
     dispatch: SkipJsonSchema[Callable[[str], Any]]
     exception_level: SkipJsonSchema[str]
+    mime_type: str | None = None
+
+    @field_validator("mime_type", mode="before")
+    @classmethod
+    def set_default_mime_type(cls, mime_type: str | None) -> str | None:
+        return mime_type  # in place of FastMCP's text/plain: as on AWS, a missing one stays missing
 
     async def read(self) -> ResourceResult:
         with _exception_level(f"resource {self.uri}", self.exception_level):
@@ -393,6 +408,12 @@ class GatewayResourceTemplate(ResourceTemplate):
 
     dispatch: SkipJsonSchema[Callable[[str], Any]]
     exception_level: SkipJsonSchema[str]
+    mime_type: str | None = None
+
+    @field_validator("mime_type", mode="before")
+    @classmethod
+    def set_default_mime_type(cls, mime_type: str | None) -> str | None:
+        return mime_type  # in place of FastMCP's text/plain: as on AWS, a missing one stays missing
 
     async def create_resource(self, uri: str, params: dict[str, Any]) -> Resource:  # noqa: ARG002  # the concrete URI is forwarded whole
         # The server hands us the already-concrete URI; the upstream matches
@@ -424,6 +445,7 @@ def _make_resource_dispatch(target: Target):
 def _make_gateway_prompt(target: Target, pd: PromptDef, exception_level: ExceptionLevel) -> GatewayPrompt:
     return GatewayPrompt(
         name=full_name(target, pd.name),
+        title=pd.title,
         description=pd.description,
         arguments=[PromptArgument(**a) for a in pd.arguments],
         dispatch=_make_prompt_dispatch(target, pd.name),

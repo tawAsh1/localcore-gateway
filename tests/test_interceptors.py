@@ -433,7 +433,7 @@ async def _ask(url: str) -> tuple[Any, list, float]:
         return ElicitResult(action="accept", content=response_type(value="yes"))
 
     async with Client(url, elicitation_handler=elicit) as c:
-        res = await c.call_tool("up___ask", {"delay": 1}, progress_handler=on_progress, raise_on_error=False)
+        res = await c.call_tool("up___ask", {"delay": 2}, progress_handler=on_progress, raise_on_error=False)
     return res, [p[0] for p in progress], asked - progress[0][1]
 
 

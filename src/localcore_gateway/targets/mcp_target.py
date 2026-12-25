@@ -420,6 +420,7 @@ class MCPTarget(Target):
                 prompts = [
                     PromptDef(
                         name=p.name,
+                        title=p.title,
                         description=p.description or "",
                         arguments=[
                             {"name": a.name, "description": a.description, "required": bool(a.required)}
@@ -434,7 +435,7 @@ class MCPTarget(Target):
                         uri=str(r.uri),
                         title=r.title,
                         description=r.description or "",
-                        mime_type=r.mimeType or "text/plain",
+                        mime_type=r.mimeType,
                     )
                     for r in await _tolerate_unimplemented(client.list_resources())
                 ] + [
@@ -442,7 +443,7 @@ class MCPTarget(Target):
                         uri=t.uriTemplate,
                         title=t.title,
                         description=t.description or "",
-                        mime_type=t.mimeType or "text/plain",
+                        mime_type=t.mimeType,
                         template=True,
                     )
                     for t in await _tolerate_unimplemented(client.list_resource_templates())

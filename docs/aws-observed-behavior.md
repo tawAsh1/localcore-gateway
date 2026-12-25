@@ -221,8 +221,9 @@ Catalog:
 - Tool names containing `___`, `.`, `-` and `/` work. All pages of the upstream's
   `tools/list` are read.
 - Resources and templates are listed with the URI (or template) as their `name`.
-  `title` and `mimeType` are kept. A missing `description` becomes `""`, for
-  prompts too.
+  `title` and `mimeType` are kept, and a missing `mimeType` stays missing, in
+  `resources/read` too. A missing `description` becomes `""`. Prompts keep their
+  `title`.
 - A URI that two targets have is listed once. The target that was created first,
   and was also first by name, answered reads, for templates too.
 - The upstream's `logging` and `completions` capabilities are not passed on.
@@ -253,6 +254,7 @@ Streaming, if the gateway has it enabled and the request accepts
 - `initialize` advertises no `logging`, but `logging/setLevel` works. The methods
   AWS refuses get the MCP SDK's error codes.
 - For shared URIs, config order decides (after `resource_priority`).
+- Catalog entries without a `_meta` of their own have FastMCP's, `{"fastmcp":{"tags":[]}}`.
 
 ## Unknown names
 

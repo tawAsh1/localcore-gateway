@@ -56,6 +56,12 @@ def _upstream(tools: list[mt.Tool], call: Callable[[], mt.CallToolResult]) -> It
     async def _call(_name: str, _arguments: dict[str, Any]) -> mt.CallToolResult:
         return call()
 
+    with _serve_upstream(srv) as url:
+        yield url
+
+
+@contextlib.contextmanager
+def _serve_upstream(srv: Server) -> Iterator[str]:
     manager = StreamableHTTPSessionManager(srv)
 
     async def app(scope, receive, send):
@@ -301,3 +307,65 @@ async def test_priority_between_old_and_new_default_beats_an_unset_one():
             for t in targets:
                 await t.aclose()
     assert out.text == "explicit"
+
+
+# --- prompts and resources ---
+
+
+@pytest.mark.parametrize(("kind", "prompt"), [("mcp", "up___p"), ("aws-gateway", "p")])
+def test_prompt_titles_and_missing_mime_types_are_passed_on(kind, prompt):
+    srv: Server = Server("raw")
+
+    @srv.list_tools()
+    async def _tools() -> list[mt.Tool]:
+        return []
+
+    @srv.list_prompts()
+    async def _prompts() -> list[mt.Prompt]:
+        arguments = [mt.PromptArgument(name="x", required=True)]
+        return [mt.Prompt(name="p", title="P", description="d", arguments=arguments)]
+
+    @srv.list_resources()
+    async def _resources() -> list[mt.Resource]:
+        return [mt.Resource(uri="demo://a", name="a"), mt.Resource(uri="demo://b", name="b", mimeType="text/plain")]
+
+    @srv.list_resource_templates()
+    async def _templates() -> list[mt.ResourceTemplate]:
+        return [mt.ResourceTemplate(uriTemplate="demo://t/{n}", name="t")]
+
+    async def _read(req: mt.ReadResourceRequest) -> mt.ServerResult:  # the SDK's decorator would add a MIME type
+        uri = req.params.uri
+        contents: list[Any] = [
+            mt.TextResourceContents(uri=uri, text="body"),
+            mt.BlobResourceContents(uri=uri, blob="aW1n"),
+            mt.TextResourceContents(uri=uri, text="a,b", mimeType="text/csv"),
+        ]
+        return mt.ServerResult(mt.ReadResourceResult(contents=contents))
+
+    srv.request_handlers[mt.ReadResourceRequest] = _read
+
+    with _serve_upstream(srv) as url, _serve(url, kind, stateless=True) as gw:
+
+        def ask(method: str, **params: Any) -> dict[str, Any]:
+            message = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+            result = httpx.post(gw.url, json=message, timeout=20).json()["result"]
+            for entry in next(iter(result.values())):
+                entry.pop("_meta", None)  # FastMCP's own marker
+            return result
+
+        assert ask("prompts/list")["prompts"] == [
+            {"name": prompt, "title": "P", "description": "d", "arguments": [{"name": "x", "required": True}]}
+        ]
+        assert ask("resources/list")["resources"] == [
+            {"uri": "demo://a", "name": "demo://a", "description": ""},
+            {"uri": "demo://b", "name": "demo://b", "description": "", "mimeType": "text/plain"},
+        ]
+        assert ask("resources/templates/list")["resourceTemplates"] == [
+            {"uriTemplate": "demo://t/{n}", "name": "demo://t/{n}", "description": ""}
+        ]
+        for uri in ("demo://a", "demo://t/1"):
+            assert ask("resources/read", uri=uri)["contents"] == [
+                {"uri": uri, "text": "body"},
+                {"uri": uri, "blob": "aW1n"},
+                {"uri": uri, "text": "a,b", "mimeType": "text/csv"},
+            ]
