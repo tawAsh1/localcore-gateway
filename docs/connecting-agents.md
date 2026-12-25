@@ -115,7 +115,7 @@ requires `Accept: text/event-stream`.
 with their JSON Schemas). Agents discover tools from that list.
 
 Like the real gateway, it returns
-[30 tools per page](configuration.md#tools_page_size--toolslist-paging). The
+[30 tools per page](configuration.md#tools_page_size--paging-of-the-lists). The
 FastMCP client above follows the pages by itself; a client that does not has to
 repeat the request with the `nextCursor` it got, or it misses tools. In Strands,
 `list_tools_sync()` returns one page; pass its `pagination_token` to get the next.

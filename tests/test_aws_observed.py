@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
+from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -21,6 +23,10 @@ from localcore_gateway.validation import argument_error
 from test_mcp_fidelity import OUTPUT_SCHEMA, _tool, _upstream
 
 PREFIX = "ValidationException - Parameter validation failed: Invalid request parameters:"
+SERVER_ERROR = (
+    r"OpenAPIClientException - Error executing HTTP request for [0-9a-f-]{36}: "
+    r"Server error: API request failed with status: "
+)
 LEVELS = pytest.mark.parametrize("level", ["DEBUG", "NONE"])
 
 
@@ -73,18 +79,91 @@ _OBJ = {"type": "object"}
         ),
         ({"n": {"minimum": 5}}, {"n": 1}, ["Field '/n' minimum validation failed: must have a minimum value of 5"]),
         ({}, {"extra": 1}, []),
-        # Not measured: our wording.
-        (
-            {"s": {"type": ["string", "null"]}},
-            {"s": 1},
-            ["Field '/s' has invalid type: integer found, [string, null] expected"],
-        ),
-        ({"s": {"maxLength": 1}}, {"s": "ab"}, ["Field '/s' maxLength validation failed: 'ab' is too long"]),
     ],
 )
 def test_argument_errors(schema, arguments, lines):
     text = argument_error("t", arguments, {**_OBJ, "properties": schema})
     assert text == ("\n".join([PREFIX, *(f"- {line}" for line in lines)]) if lines else None)
+
+
+_ONE = "oneOf validation failed: must be valid to one and only one schema, but"
+_STRING_OR_INTEGER = [{"type": "string"}, {"type": "integer"}]
+
+
+# Each line without its beginning, "- Field '/f".
+@pytest.mark.parametrize(
+    ("schema", "value", "lines"),
+    [
+        ({"type": ["string", "null"]}, 1, "' has invalid type: integer found, [string, null] expected"),
+        ({"minLength": 2}, "a", "' minLength validation failed: must be at least 2 characters long"),
+        ({"maxLength": 3}, "abcd", "' maxLength validation failed: must be at most 3 characters long"),
+        ({"pattern": "^a+$"}, "b", "' pattern validation failed: does not match the regex pattern ^a+$"),
+        ({"maximum": 5}, 6, "' maximum validation failed: must have a maximum value of 5"),
+        ({"exclusiveMinimum": 5}, 5, "' exclusiveMinimum validation failed: must have an exclusive minimum value of 5"),
+        ({"exclusiveMaximum": 5}, 5, "' exclusiveMaximum validation failed: must have an exclusive maximum value of 5"),
+        ({"multipleOf": 2}, 3, "' multipleOf validation failed: must be multiple of 2"),
+        ({"minItems": 1}, [], "' minItems validation failed: must have at least 1 items but found 0"),
+        ({"maxItems": 2}, [1, 2, 3], "' maxItems validation failed: must have at most 2 items but found 3"),
+        ({"uniqueItems": True}, [1, 1], "' uniqueItems validation failed: must have only unique items in the array"),
+        ({"items": {"type": "integer"}}, [1, "a"], "/1' has invalid type: string found, integer expected"),
+        ({"const": "c"}, "d", "' const validation failed: must be the constant value 'c'"),
+        (
+            {"enum": [1, "a", None]},
+            2,
+            '\' enum validation failed: does not have a value in the enumeration [1, "a", null]',
+        ),
+        ({"minProperties": 1}, {}, "' minProperties validation failed: must have at least 1 properties"),
+        ({"maxProperties": 1}, {"a": 1, "b": 1}, "' maxProperties validation failed: must have at most 1 properties"),
+        (
+            {"anyOf": _STRING_OR_INTEGER},
+            True,
+            [
+                "' has invalid type: boolean found, string expected",
+                "' has invalid type: boolean found, integer expected",
+            ],
+        ),
+        (
+            {"oneOf": _STRING_OR_INTEGER},
+            True,
+            [
+                f"' {_ONE} 0 are valid",
+                "' has invalid type: boolean found, string expected",
+                "' has invalid type: boolean found, integer expected",
+            ],
+        ),
+        ({"oneOf": [{"type": "integer"}, {"minimum": 1}]}, 2, f"' {_ONE} 2 are valid with indexes '0, 1'"),
+        ({"allOf": [{"type": "string"}, {}]}, 1, "' has invalid type: integer found, string expected"),
+        (
+            {"not": {"type": "string"}},
+            "a",
+            '\' not validation failed: must not be valid to the schema {"type":"string"}',
+        ),
+        ({"$ref": "#/$defs/S"}, 1, "' has invalid type: integer found, string expected"),
+        (
+            {"patternProperties": {"^x": {"$ref": "#/$defs/S"}}},
+            {"xa": 1},
+            "/xa' has invalid type: integer found, string expected",
+        ),
+        (
+            {"additionalProperties": {"type": "string"}},
+            {"xa": 1},
+            "/xa' has invalid type: integer found, string expected",
+        ),
+        ({"type": "string", "format": "email"}, "nope", []),
+        # Not measured: the validator's own words.
+        (
+            {"contains": {"type": "string"}},
+            [1],
+            "' contains validation failed: [1] does not contain items matching the given schema",
+        ),
+    ],
+    ids=lambda v: next(iter(v)) if isinstance(v, dict) and v else "",
+)
+def test_wording(schema, value, lines):
+    lines = [lines] if isinstance(lines, str) else lines
+    root = {**_OBJ, "properties": {"f": schema}, "$defs": {"S": {"type": "string"}}}
+    text = argument_error("t", {"f": value}, root)
+    assert text == ("\n".join([PREFIX, *(f"- Field '/f{line}" for line in lines)]) if lines else None)
 
 
 def test_every_argument_error_gets_a_line():
@@ -159,10 +238,11 @@ def test_a_deployed_gateway_validates_for_itself():
     [
         {},
         {"params": []},
+        {"params": {"arguments": {}}},
         {"params": {"name": "m___t", "arguments": None}},
         {"params": {"name": "m___t", "arguments": []}},
     ],
-    ids=["no-params", "params-list", "null-arguments", "list-arguments"],
+    ids=["no-params", "params-list", "no-name", "null-arguments", "list-arguments"],
 )
 @pytest.mark.parametrize("stateless", [True, False])
 def test_malformed_call(message, stateless):
@@ -265,7 +345,14 @@ def test_openapi_results():
         "/text": Response("hello"),
         "/empty": Response(status_code=204),
         "/missing": Response('{"why": "nf"}', status_code=404, media_type="application/json"),
+        "/moved": Response("gone", status_code=302, headers={"location": "/json"}),
         "/down": Response(status_code=503),
+        "/broken": Response("why", status_code=500),
+        "/json-as-text": Response('{"a": 1}'),
+        "/bad-json": Response("{", media_type="application/json"),
+        "/string": JSONResponse("s"),
+        "/null": JSONResponse(None),
+        "/mcp-result": JSONResponse({"content": [{"type": "text", "text": "hi"}], "isError": True}),
     }
 
     async def answer(request) -> Response:
@@ -284,15 +371,24 @@ def test_openapi_results():
                 ("list", "[1.0,null]"),
                 ("text", '{"content":"hello"}'),
                 ("empty", '{"content":""}'),
+                ("json-as-text", '{"a":1}'),
+                ("bad-json", '{"content":"{"}'),
+                ("string", '"s"'),
+                ("null", "null"),
             ]:
                 result = _call(gw.url, f"api___{name}")
                 assert result == {"content": [{"type": "text", "text": text}], "isError": False}
+            assert _call(gw.url, "api___mcp-result") == {"content": [{"type": "text", "text": "hi"}], "isError": True}
+            moved, broken = _call(gw.url, "api___moved"), _call(gw.url, "api___broken")
             missing, down = _call(gw.url, "api___missing"), _call(gw.url, "api___down")
         with _serve(target, level="NONE") as gw:
             assert _text(_call(gw.url, "api___missing")) == "An internal error occurred. Please retry later."
     block = {"type": "text", "text": 'Client error: API request failed with status: 404 - {"why": "nf"}'}
     assert missing == {"content": [block], "_meta": {"debug": block}, "isError": True}
-    assert _text(down) == "Server error: API request failed with status: 503"
+    assert _text(moved) == "Client error: API request failed with status: 302"
+    assert re.fullmatch(f"{SERVER_ERROR}500 - why", _text(broken))
+    assert re.fullmatch(f"{SERVER_ERROR}503", _text(down))
+    assert down == {"content": down["content"], "isError": True}
 
 
 # --- MCP-server targets ---
@@ -310,6 +406,107 @@ def test_upstream_jsonrpc_error(level, kind, prefix):
     with _upstream([_tool()], fail) as url, _serve({"type": kind, "name": "up", "url": url}, level=level) as gw:
         result = _call(gw.url, "up___t" if kind == "mcp" else "t")
     assert result == {"content": [{"type": "text", "text": f"{prefix}no such city"}], "isError": True}
+
+
+def _raw_upstream(answer: Callable[[Any], Response]):
+    """An upstream that answers tools/call with ``answer(<JSON-RPC ID>)``, whatever that is."""
+    srv = FastMCP("up")
+    srv.tool(lambda: "ok", name="t")
+    inner = srv.http_app(path="/mcp")
+
+    async def app(scope, receive, send):
+        if scope["type"] != "http" or scope["method"] != "POST":
+            await inner(scope, receive, send)
+            return
+        message = await receive()
+        call = json.loads(message["body"])
+        if call["method"] == "tools/call":
+            await answer(call["id"])(scope, receive, send)
+            return
+        pending = [message]
+
+        async def replay():
+            return pending.pop() if pending else await receive()
+
+        await inner(scope, replay, send)
+
+    return serve_asgi(app)
+
+
+def _event(status: int, data: str) -> str:
+    return f"AggregateResponseEvent[responseInfo=ResponseInfo{{statusCode={status}, version=HTTP_1_1}}, data={data}\n]"
+
+
+@pytest.mark.parametrize(
+    ("answer", "text"),
+    [
+        (Response("why", 400), "Bad Request. Status code:400, response-event:" + _event(400, "why")),
+        (Response("why", 404), "Server Not Found. Status code:404, response-event:" + _event(404, "why")),
+        (Response("why", 429), "Failed to send message: " + _event(429, "why")),
+        (Response("why", 500), "Failed to send message: " + _event(500, "why")),
+        (Response("<p>", media_type="text/html"), "Unknown media type returned: text/html"),
+        # AWS sent no answer to these within 90 seconds.
+        (Response("{", media_type="application/json"), "the answer is not a JSON-RPC message"),
+        (
+            Response(": nothing\n\n", media_type="text/event-stream"),
+            "the event stream ended without an answer",
+        ),
+    ],
+    ids=["400", "404", "429", "500", "html", "bad-json", "empty-stream"],
+)
+def test_unusable_upstream_answers(answer, text):
+    with (
+        _raw_upstream(lambda _id: answer) as base,
+        _serve({"type": "mcp", "name": "up", "url": f"{base}/mcp", "timeout_sec": 10}) as gw,
+    ):
+        result = _call(gw.url, "up___t")
+    text = f"McpException - MCP invocation failed: {text}"
+    assert result == {"content": [{"type": "text", "text": text}], "isError": True}
+
+
+def test_invalid_upstream_content_block():
+    def answer(call_id: Any) -> Response:
+        return JSONResponse({"jsonrpc": "2.0", "id": call_id, "result": {"content": [{"type": "nope"}]}})
+
+    with (
+        _raw_upstream(answer) as base,
+        _serve({"type": "mcp", "name": "up", "url": f"{base}/mcp", "timeout_sec": 10}) as gw,
+    ):
+        text = _text(_call(gw.url, "up___t"))
+    assert text.startswith("McpException - MCP invocation failed: Could not resolve subtype of McpSchema$Content")
+
+
+@pytest.mark.parametrize("status", [400, 404])
+def test_a_forgotten_upstream_session_is_replaced(status):
+    """What a restarted upstream answers; the next call must work again."""
+    srv = FastMCP("up")
+    srv.tool(lambda: "ok", name="t")
+    inner = srv.http_app(path="/mcp")
+    state = {"refuse": False}
+
+    async def app(scope, receive, send):
+        if scope["type"] == "http" and state["refuse"] and any(k == b"mcp-session-id" for k, _ in scope["headers"]):
+            await Response(status_code=status)(scope, receive, send)
+            state["refuse"] = False
+        else:
+            await inner(scope, receive, send)
+
+    with serve_asgi(app) as base, _serve({"type": "mcp", "name": "up", "url": f"{base}/mcp"}) as gw:
+        assert not _call(gw.url, "up___t")["isError"]
+        state["refuse"] = True
+        assert f"Status code:{status}" in _text(_call(gw.url, "up___t"))
+        assert not _call(gw.url, "up___t")["isError"]
+
+
+def test_a_tool_without_a_description_is_listed_without_one():
+    tool = _tool()
+    tool.description = None
+    with (
+        _upstream([tool], lambda: mt.CallToolResult(content=[])) as url,
+        _serve({"type": "mcp", "name": "up", "url": url}) as gw,
+    ):
+        [listed] = _post(gw.url, "tools/list").json()["result"]["tools"]
+    assert "description" not in listed
 
 
 @LEVELS

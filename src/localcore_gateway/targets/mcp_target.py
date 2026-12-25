@@ -59,7 +59,7 @@ import contextlib
 import json
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 import httpx
 from fastmcp import Client
@@ -77,6 +77,8 @@ from mcp.types import (
     ElicitRequestFormParams,
     ElicitRequestURLParams,
     ErrorData,
+    JSONRPCError,
+    JSONRPCMessage,
 )
 from pydantic import ValidationError
 
@@ -140,6 +142,17 @@ def _first_url_elicitation(error: ErrorData) -> ElicitRequestURLParams | None:
     return None
 
 
+def _http_refusal(status: int, body: str) -> str:
+    """AWS's text for an HTTP error status, that of its Java client."""
+    if status in (401, 403):
+        return "Authorization error when sending message"
+    event = f"AggregateResponseEvent[responseInfo=ResponseInfo{{statusCode={status}, version=HTTP_1_1}}, data={body}\n]"
+    if status in (400, 404):
+        reason = "Bad Request" if status == 400 else "Server Not Found"
+        return f"{reason}. Status code:{status}, response-event:{event}"
+    return f"Failed to send message: {event}"
+
+
 # McpErrors the MCP SDK's client makes up itself: request timeout, dropped
 # connection, HTTP 404 ("Session terminated"; the positive number is the SDK's).
 _CLIENT_SIDE_ERRORS = frozenset({408, CONNECTION_CLOSED, 32600})
@@ -153,10 +166,17 @@ def _refusal(exc: BaseException) -> ErrorData | None:
     """The upstream's own answer behind a failed request; None if there was none."""
     if isinstance(exc, McpError):
         return None if exc.error.code in _CLIENT_SIDE_ERRORS else exc.error
+    if isinstance(exc, ValidationError):
+        problems = [e for e in exc.errors() if "content" in e["loc"]]
+        if problems:
+            where = ".".join(map(str, problems[0]["loc"]))
+            message = f"Could not resolve subtype of McpSchema$Content: {where}: {problems[0]['msg']}"
+            return ErrorData(code=INTERNAL_ERROR, message=message)
+    # Refused while connecting. Answers to calls never get this far, see `_answer`.
     cause: BaseException | None = exc
     while cause is not None:
         if isinstance(cause, httpx.HTTPStatusError) and cause.response.status_code in (401, 403):
-            return ErrorData(code=INTERNAL_ERROR, message="Authorization error when sending message")
+            return ErrorData(code=INTERNAL_ERROR, message=_http_refusal(cause.response.status_code, ""))
         cause = cause.__cause__
     return None
 
@@ -164,6 +184,38 @@ def _refusal(exc: BaseException) -> ErrorData | None:
 # The requests made on behalf of one client request. All others (initialize,
 # discovery, notifications) serve every client of the shared session.
 _CALLS = frozenset({"tools/call", "prompts/get", "resources/read"})
+
+
+def _call_id(request: httpx.Request) -> Any | None:
+    """The JSON-RPC ID if ``request`` is a call made on behalf of one client request."""
+    if request.method != "POST":
+        return None
+    message = json.loads(request.content)
+    # Our answers to upstream requests carry the upstream's IDs, not ours.
+    return message.get("id") if message.get("method") in _CALLS else None
+
+
+class _AnsweredStream(httpx.AsyncByteStream):
+    """An SSE body followed by ``error``, for a stream that ends without an answer.
+
+    After an answer the MCP SDK stops reading, so it never sees the error. If
+    the events had IDs it resumes the stream, so nothing is added.
+    """
+
+    def __init__(self, inner: httpx.AsyncByteStream, error: bytes) -> None:
+        self._inner, self._error = inner, error
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        resumable, tail = False, b"\n"
+        async for chunk in self._inner:
+            resumable = resumable or b"\nid:" in tail + chunk
+            tail = (tail + chunk)[-3:]
+            yield chunk
+        if not resumable:
+            yield b"\n\nevent: message\ndata: " + self._error + b"\n\n"
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
 
 
 class PropagatingHttpTransport(StreamableHttpTransport):
@@ -174,7 +226,12 @@ class PropagatingHttpTransport(StreamableHttpTransport):
     visible. The JSON-RPC request ID, unique within the session, connects the
     two: noted here when the caller's request is issued, looked up when that
     very message is POSTed.
+
+    It also gives calls an answer where the SDK's client would drop the
+    session (HTTP errors) or wait for the timeout (unreadable answers).
     """
+
+    session_lost = False  # the upstream refused a call in a way that can mean it forgot the session
 
     def __init__(
         self,
@@ -200,14 +257,44 @@ class PropagatingHttpTransport(StreamableHttpTransport):
             find=self._find,
             signer=self._signer,
             skip=MCP_CONNECTION_HEADERS,
+            adapt=self._answer,
         )
 
+    async def _answer(self, request: httpx.Request, response: httpx.Response) -> httpx.Response:
+        """The upstream's response, or a JSON-RPC error if the SDK's client could not use it."""
+        call_id = _call_id(request)
+        if call_id is None or response.is_redirect:
+            return response
+
+        def error(message: str) -> bytes:
+            failure = ErrorData(code=INTERNAL_ERROR, message=message)
+            return JSONRPCError(jsonrpc="2.0", id=call_id, error=failure).model_dump_json(exclude_none=True).encode()
+
+        media_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+        if response.is_error:
+            await response.aread()
+            self.session_lost |= response.status_code in (400, 404) and "mcp-session-id" in request.headers
+            body = error(_http_refusal(response.status_code, response.text))
+        elif media_type == "text/event-stream":
+            if "content-encoding" not in response.headers:
+                response.stream = _AnsweredStream(
+                    cast("httpx.AsyncByteStream", response.stream), error("the event stream ended without an answer")
+                )
+            return response
+        elif media_type != "application/json":
+            await response.aclose()
+            body = error(f"Unknown media type returned: {media_type}")
+        else:
+            try:
+                JSONRPCMessage.model_validate_json(await response.aread())
+            except ValidationError:
+                body = error("the answer is not a JSON-RPC message")
+            else:
+                return response
+        return httpx.Response(200, headers={"content-type": "application/json"}, content=body, request=request)
+
     def _find(self, request: httpx.Request) -> Exchange | None:
-        if request.method != "POST" or not self._in_flight:
-            return None
-        message = json.loads(request.content)
-        # Our answers to upstream requests carry the upstream's IDs, not ours.
-        return self._in_flight.get(message.get("id")) if message.get("method") in _CALLS else None
+        return self._in_flight.get(_call_id(request)) if self._in_flight else None
 
     @contextlib.asynccontextmanager
     async def connect_session(self, **session_kwargs: Any) -> AsyncIterator[ClientSession]:
@@ -313,7 +400,7 @@ class MCPTarget(Target):
             tools = [
                 ToolDef(
                     name=t.name,
-                    description=t.description or "",
+                    description=t.description,
                     input_schema=t.inputSchema,
                     output_schema=t.outputSchema,
                     title=t.title,
@@ -345,7 +432,7 @@ class MCPTarget(Target):
                 resources = [
                     ResourceDef(
                         uri=str(r.uri),
-                        name=r.name,
+                        title=r.title,
                         description=r.description or "",
                         mime_type=r.mimeType or "text/plain",
                     )
@@ -353,7 +440,7 @@ class MCPTarget(Target):
                 ] + [
                     ResourceDef(
                         uri=t.uriTemplate,
-                        name=t.name,
+                        title=t.title,
                         description=t.description or "",
                         mime_type=t.mimeType or "text/plain",
                         template=True,
@@ -392,10 +479,13 @@ class MCPTarget(Target):
     async def _connected_client(self) -> Client:
         """The persistent upstream client, opened lazily; re-opened if dead."""
         async with self._lock:
-            if self._client is not None and not self._client.is_connected():
+            if self._client is not None and (
+                not self._client.is_connected() or getattr(self._client.transport, "session_lost", False)
+            ):
                 # is_connected() goes false once the client's background
-                # session task unwound (upstream restart / dropped
-                # connection): discard and rebuild from scratch.
+                # session task unwound (dropped connection): discard and
+                # rebuild from scratch. A restarted upstream does not know the
+                # session any more and refuses it.
                 await self._client.close()
                 self._client = None
             if self._client is None:

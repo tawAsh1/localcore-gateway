@@ -44,7 +44,7 @@ files it references (`spec_file`, `tool_schema_file`, `env_file`).
 | `exception_level` | `DEBUG` \| `NONE` | `DEBUG` | detail of the errors clients get, AgentCore's `exceptionLevel` (below). AWS's API default corresponds to `NONE` |
 | `supported_versions` | list of `2025-03-26`, `2025-06-18`, `2025-11-25` | – (all) | MCP protocol versions clients may use, AgentCore's `supportedVersions` (below). AWS's default is `2025-03-26` only |
 | `instructions` | string | – | instructions clients get on `initialize`, AgentCore's `protocolConfiguration.mcp.instructions` |
-| `tools_page_size` | int | `30` | tools per `tools/list` page (below); `0` returns all at once |
+| `tools_page_size` | int | `30` | entries per page of `tools/list` and the other lists (below); `0` returns all at once |
 
 ### `stateless` — serving mode
 
@@ -94,14 +94,14 @@ server:
   `MCP-Protocol-Version` header a request counts as 2025-03-26.
 - `2026-07-28` is a config error: AWS supports it, this gateway does not yet.
 
-### `tools_page_size` — `tools/list` paging
+### `tools_page_size` — paging of the lists
 
 Like the real gateway, `tools/list` returns 30 tools at a time, ordered by full
-name, with a `nextCursor` while there are more. A client that ignores the cursor
+name, with a `nextCursor` while there are more. `prompts/list`, `resources/list`
+and `resources/templates/list` do the same. A client that ignores the cursor
 sees the first page only, here as on AWS. `tools_page_size: 0` turns paging off,
 like AgentCore's `disableMcpListToolsPagination: true`; other sizes have no AWS
-analog and help to test a client's paging with few tools. Prompts and resources
-are not paged.
+analog and help to test a client's paging with few tools.
 
 ### `contract_checks` — catching schema drift locally
 
@@ -132,7 +132,8 @@ Set `NONE` to see what your agent makes of the errors it gets from a gateway
 without debugging.
 
 - `DEBUG` — a failed tool call returns the full error (for a Lambda, the
-  envelope with its stack trace) as text, and again in `_meta.debug`.
+  envelope with its stack trace) as text, and again in `_meta.debug` (not for
+  HTTP 5xx answers to OpenAPI targets, as on AWS).
 - `NONE` — it returns `isError: true` with exactly
   `An internal error occurred. Please retry later.` The detail goes to the
   gateway's log and the invocation history (`lcgw tail`) only.
@@ -146,7 +147,7 @@ Not covered:
 | Case | `DEBUG` | `NONE` |
 |---|---|---|
 | Invalid arguments ([measured](aws-observed-behavior.md#arguments)) | detailed, no `_meta.debug` | same |
-| `mcp`, `aws-gateway`: the upstream answers with a JSON-RPC error, or with HTTP 401 or 403 ([measured](aws-observed-behavior.md#mcp-server-targets)) | the upstream's message, no `_meta.debug`. For `prompts/get` and `resources/read` a JSON-RPC error | same |
+| `mcp`, `aws-gateway`: the upstream answers with a JSON-RPC error, an HTTP error or something unreadable ([measured](aws-observed-behavior.md#mcp-server-targets) for JSON-RPC errors, 401 and 403) | the upstream's message, no `_meta.debug`. For `prompts/get` and `resources/read` a JSON-RPC error | same |
 | Unknown tool, prompt or resource name ([measured](aws-observed-behavior.md#unknown-names)) | JSON-RPC error `-32602` | same |
 | `isError: true` result of an upstream MCP server (`mcp`, `aws-gateway`) | unchanged | unchanged: it is the tool's own answer |
 | URL elicitation (JSON-RPC error `-32042`) | forwarded | forwarded: the client has to act on it |
@@ -189,9 +190,10 @@ A REST API's OpenAPI spec becomes MCP tools. **Faithful to AgentCore**: the
 tool name is each operation's `operationId` **verbatim** (operationId is
 **required** on every operation — a missing one is a config error), and the
 spec's own `securitySchemes` are ignored — outbound auth is configured here.
-FastMCP does the spec→HTTP translation; OpenAPI 3.0/3.1, JSON-centric (same
-support envelope as the real gateway — `oneOf`/`anyOf`/`allOf` and complex
-parameter serializers are unsupported upstream).
+Tool schemas and requests follow what AWS was
+[measured to do](aws-observed-behavior.md#openapi-targets) with OpenAPI 3.0 and
+3.1 specs: `$ref`s inlined, a parameter and a body property of the same name as
+one argument, arrays in a query comma-joined.
 
 | Key | Type | Default | Notes |
 |---|---|---|---|

@@ -666,8 +666,9 @@ class ServerConfig(BaseModel):
     tools_page_size: int = Field(
         default=30,
         ge=0,
-        description="Tools per `tools/list` page. 30 (default) = what AWS was measured to use; 0 = all tools at "
-        "once (AgentCore `protocolConfiguration.mcp.disableMcpListToolsPagination`).",
+        description="Entries per page of `tools/list`, and of the prompt, resource and resource template lists. "
+        "30 (default) = what AWS was measured to use; 0 = everything at once (AgentCore "
+        "`protocolConfiguration.mcp.disableMcpListToolsPagination`, which is documented for tools only).",
     )
 
 
