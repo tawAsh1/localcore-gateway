@@ -31,6 +31,7 @@ from starlette.responses import JSONResponse, Response
 
 from localcore_gateway.accept import AcceptCompatMiddleware
 from localcore_gateway.config import GatewayConfig, load_config
+from localcore_gateway.console import setup_logging, startup_errors
 from localcore_gateway.gateway import build_gateway, sync_targets
 from localcore_gateway.history import InvocationLog
 from localcore_gateway.interceptors import InterceptorMiddleware, build_interceptors
@@ -129,6 +130,7 @@ def asgi() -> Any:
     cfg_path = os.environ.get("LCGW_CONFIG")
     if not cfg_path:
         raise RuntimeError("LCGW_CONFIG is not set")
-    cfg = load_config(cfg_path)
-    app, _, _ = build_app(cfg)
+    setup_logging(server=True)  # the reloader runs this in a new process
+    with startup_errors("\n[dev] not serving; save the config or a handler to try again"):
+        app, _, _ = build_app(load_config(cfg_path))
     return app

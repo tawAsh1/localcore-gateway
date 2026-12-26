@@ -30,6 +30,9 @@ files it references (`spec_file`, `tool_schema_file`, `env_file`).
 | `interceptor_configurations` | list | `[]` | Lambda functions run on every request and response ([below](#interceptor_configurations-interceptorconfigurations)) |
 | `targets` | list | `[]` | gateway targets; each is `type: lambda`, `type: openapi`, `type: smithy`, `type: mcp`, `type: aws-gateway`, or `type: mock` (mixable) |
 
+A misspelled key is ignored, with a warning in the log that names it. Top-level
+or nested keys starting with `x-` are ignored silently, e.g. to hold YAML anchors.
+
 ## `server` (`ServerConfig`)
 
 | Key | Type | Default | Notes |

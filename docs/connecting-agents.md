@@ -21,7 +21,7 @@ from fastmcp import Client
 async with Client("http://127.0.0.1:8080/mcp") as c:
     tools = await c.list_tools()
     res = await c.call_tool("demo___add", {"a": 2, "b": 40})
-    print(res.content[0].text)   # {"sum":42.0}
+    print(res.content[0].text)   # {"sum":42}
 ```
 
 The local gateway has no inbound auth, so no token is required. Any

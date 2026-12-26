@@ -67,6 +67,7 @@ from fastmcp.client.elicitation import ElicitResult
 from fastmcp.client.transports import ClientTransport, StdioTransport, StreamableHttpTransport
 from fastmcp.server.dependencies import get_context
 from mcp import ClientSession
+from mcp.server.lowlevel.server import request_ctx
 from mcp.shared._httpx_utils import create_mcp_http_client
 from mcp.shared.exceptions import McpError
 from mcp.types import (
@@ -92,6 +93,29 @@ from localcore_gateway.targets.base import PromptDef, ResourceDef, Target, ToolD
 # underlying httpx client, so query-param keys work too and SigV4 covers the
 # whole session (initialize, notifications, the GET stream, DELETE).
 from localcore_gateway.targets.openapi_target import _build_auth
+
+
+@dataclass(frozen=True, eq=False)
+class _Caller:
+    """The client request a call_tool serves, usable from another task.
+
+    fastmcp's Context looks up its session and request id in a context
+    variable. The upstream session's task, which runs the upstream handlers,
+    keeps the value from when it was started: the request that opened the
+    session, not the one being served.
+    """
+
+    context: Any
+    request: Any
+
+    @contextlib.contextmanager
+    def active(self) -> Iterator[Any]:
+        """The Context, bound to this caller's request within the block."""
+        token = request_ctx.set(self.request)
+        try:
+            yield self.context
+        finally:
+            request_ctx.reset(token)
 
 
 def _run_sync(coro: Any) -> Any:
@@ -351,12 +375,12 @@ class MCPTarget(Target):
         # but worth knowing if your upstream server is slow to boot.
         self._client: Client | None = None
         self.resource_priority = cfg.resource_priority
-        # Server Contexts of in-flight call_tool callers, most recent last.
+        # In-flight call_tool callers, most recent last.
         # Client-LEVEL upstream handlers (log / elicitation / sampling) run
         # on the upstream session's own task where get_context() cannot see
         # the caller, so they route through here instead. With concurrent
         # callers the most recent one is picked (documented caveat).
-        self._callers: list[Any] = []
+        self._callers: list[_Caller] = []
 
         self._apply_catalog(_run_sync(self._discover()))
 
@@ -509,10 +533,10 @@ class MCPTarget(Target):
             return self._client
 
     @staticmethod
-    def _caller_context() -> Any | None:
-        """The active fastmcp server Context, or None (direct invocation)."""
+    def _current_caller() -> _Caller | None:
+        """Who is calling, or None (direct invocation)."""
         try:
-            return get_context()
+            return _Caller(get_context(), request_ctx.get(None))
         except RuntimeError:
             return None
 
@@ -527,10 +551,11 @@ class MCPTarget(Target):
         data = message.data
         text = data.get("msg") if isinstance(data, dict) and "msg" in data else str(data)
         extra = data.get("extra") if isinstance(data, dict) else None
-        await self._callers[-1].log(str(text), level=message.level, logger_name=message.logger, extra=extra)
+        with self._callers[-1].active() as ctx:
+            await ctx.log(str(text), level=message.level, logger_name=message.logger, extra=extra)
 
-    def _interactive_caller(self, what: str) -> Any:
-        """The caller Context an upstream {elicitation,sampling} goes to."""
+    def _interactive_caller(self, what: str) -> _Caller:
+        """The caller an upstream {elicitation,sampling} request goes to."""
         if self._gw.server.stateless:
             raise RuntimeError(f"{what} passthrough requires sessions (set server.stateless: false)")
         if not self._callers:
@@ -539,7 +564,7 @@ class MCPTarget(Target):
 
     async def _forward_elicitation(self, message: str, _response_type: Any, params: Any, _context: Any) -> ElicitResult:
         """Upstream elicitation request -> our caller, answer travels back."""
-        ctx = self._interactive_caller("elicitation")
+        caller = self._interactive_caller("elicitation")
         if not isinstance(params, ElicitRequestFormParams):
             # URL-mode elicitation REQUESTS: documented limitation (the
             # -32042 error form is forwarded, see call_tool).
@@ -548,23 +573,24 @@ class MCPTarget(Target):
             raise RuntimeError("URL-mode elicitation passthrough is not supported")  # noqa: TRY004
         # ctx.session is the SDK ServerSession: the raw requestedSchema is
         # forwarded 1:1 (no re-typing), and the raw answer travels back.
-        res = await ctx.session.elicit_form(message, params.requestedSchema, related_request_id=ctx.request_id)
+        with caller.active() as ctx:
+            res = await ctx.session.elicit_form(message, params.requestedSchema, related_request_id=ctx.request_id)
         return ElicitResult(action=res.action, content=res.content)
 
     async def _forward_sampling(self, _messages: Any, params: Any, _context: Any) -> Any:
         """Upstream sampling request -> our caller's LLM, result back down."""
-        ctx = self._interactive_caller("sampling")
-        return await ctx.session.create_message(
-            messages=params.messages,
-            max_tokens=params.maxTokens,
-            system_prompt=params.systemPrompt,
-            include_context=params.includeContext,
-            temperature=params.temperature,
-            stop_sequences=params.stopSequences,
-            metadata=params.metadata,
-            model_preferences=params.modelPreferences,
-            related_request_id=ctx.request_id,
-        )
+        with self._interactive_caller("sampling").active() as ctx:
+            return await ctx.session.create_message(
+                messages=params.messages,
+                max_tokens=params.maxTokens,
+                system_prompt=params.systemPrompt,
+                include_context=params.includeContext,
+                temperature=params.temperature,
+                stop_sequences=params.stopSequences,
+                metadata=params.metadata,
+                model_preferences=params.modelPreferences,
+                related_request_id=ctx.request_id,
+            )
 
     def _exchange(self) -> Exchange:
         """This call's propagation.
@@ -583,21 +609,22 @@ class MCPTarget(Target):
                 },
                 is_error=True,
             )
-        # The caller's Context (None when invoked outside a server request,
+        # The caller (None when invoked outside a server request,
         # e.g. `lcgw invoke` or direct target calls in tests): upstream
         # progress re-emits through it, and it anchors the log/elicitation/
         # sampling forwarding for the duration of the call.
-        ctx = self._caller_context()
+        caller = self._current_caller()
         progress_handler = None
-        if ctx is not None:
-            self._callers.append(ctx)
+        if caller is not None:
+            self._callers.append(caller)
 
             async def progress_handler(  # matches fastmcp's ProgressHandler
                 progress: float, total: float | None, message: str | None
             ) -> None:
                 # No-op unless OUR caller sent a progressToken (the SDK keys
                 # the notification to it) -- faithful passthrough semantics.
-                await ctx.report_progress(progress, total, message)
+                with caller.active() as ctx:
+                    await ctx.report_progress(progress, total, message)
 
         try:
             client = await self._connected_client()
@@ -622,8 +649,8 @@ class MCPTarget(Target):
             payload["elicitation"] = elicitation.model_dump(by_alias=True, exclude_none=True)
             return ToolOutcome(payload=payload, is_error=True, url_elicitation=elicitation)
         finally:
-            if ctx is not None:
-                self._callers.remove(ctx)
+            if caller is not None:
+                self._callers.remove(caller)
         if res.isError:
             text = "".join(getattr(b, "text", "") for b in (res.content or []))
             return ToolOutcome(

@@ -515,33 +515,41 @@ def _resource_owner_map(targets: list[Target]) -> dict[str, tuple[Target, Resour
     return owners
 
 
+def _build_target(tc: Any, cfg: GatewayConfig) -> Target:
+    if tc.type == "lambda":
+        return LambdaTarget(tc, cfg)
+    if tc.type == "openapi":
+        from localcore_gateway.targets.openapi_target import OpenAPITarget
+
+        return OpenAPITarget(tc, cfg)
+    if tc.type == "mcp":
+        from localcore_gateway.targets.mcp_target import MCPTarget
+
+        return MCPTarget(tc, cfg)
+    if tc.type == "aws-gateway":
+        from localcore_gateway.targets.aws_gateway_target import AWSGatewayTarget
+
+        return AWSGatewayTarget(tc, cfg)
+    if tc.type == "mock":
+        from localcore_gateway.targets.mock_target import MockTarget
+
+        return MockTarget(tc)
+    if tc.type == "smithy":
+        from localcore_gateway.targets.smithy_target import SmithyTarget
+
+        return SmithyTarget(tc, cfg)
+    raise ValueError(f"unsupported target type: {tc.type!r}")  # pragma: no cover - config validation prevents this
+
+
 def build_targets(cfg: GatewayConfig) -> list[Target]:
     targets: list[Target] = []
     for tc in cfg.targets:
-        if tc.type == "lambda":
-            targets.append(LambdaTarget(tc, cfg))
-        elif tc.type == "openapi":
-            from localcore_gateway.targets.openapi_target import OpenAPITarget
-
-            targets.append(OpenAPITarget(tc, cfg))
-        elif tc.type == "mcp":
-            from localcore_gateway.targets.mcp_target import MCPTarget
-
-            targets.append(MCPTarget(tc, cfg))
-        elif tc.type == "aws-gateway":
-            from localcore_gateway.targets.aws_gateway_target import AWSGatewayTarget
-
-            targets.append(AWSGatewayTarget(tc, cfg))
-        elif tc.type == "mock":
-            from localcore_gateway.targets.mock_target import MockTarget
-
-            targets.append(MockTarget(tc))
-        elif tc.type == "smithy":
-            from localcore_gateway.targets.smithy_target import SmithyTarget
-
-            targets.append(SmithyTarget(tc, cfg))
-        else:  # pragma: no cover - config validation prevents this
-            raise ValueError(f"unsupported target type: {tc.type!r}")
+        try:
+            targets.append(_build_target(tc, cfg))
+        except Exception as exc:
+            if repr(tc.name) not in str(exc):
+                exc.add_note(f"target {tc.name!r} ({tc.type})")
+            raise
     return targets
 
 
