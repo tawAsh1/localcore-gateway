@@ -39,13 +39,10 @@ auth token, since the local gateway is unauthenticated):
 from strands import Agent
 from strands.models import BedrockModel
 from strands.tools.mcp import MCPClient
-from mcp.client.streamable_http import streamablehttp_client
 
-mcp_client = MCPClient(lambda: streamablehttp_client("http://127.0.0.1:8080/mcp"))
-with mcp_client:                          # start once; keep open while the agent runs
-    tools = mcp_client.list_tools_sync()  # demo___add, demo___weather, ...
-    agent = Agent(model=BedrockModel(), tools=tools)
-    agent("What's the weather in Osaka? add 19 and 23")
+gateway = MCPClient(url="http://127.0.0.1:8080/mcp")
+agent = Agent(model=BedrockModel(), tools=[gateway])   # demo___add, demo___weather, ...
+agent("What's the weather in Osaka? add 19 and 23")
 ```
 
 Runnable example: [`examples/strands_agent.py`](../examples/strands_agent.py).
@@ -116,7 +113,8 @@ Like the real gateway, it returns
 [30 tools per page](configuration.md#tools_page_size--paging-of-the-lists). The
 FastMCP client above follows the pages by itself; a client that does not has to
 repeat the request with the `nextCursor` it got, or it misses tools. In Strands,
-`list_tools_sync()` returns one page; pass its `pagination_token` to get the next.
+pass the `MCPClient` itself to the agent, as above: `list_tools_sync()` returns
+only one page.
 
 AgentCore's builtin semantic tool-search tool
 (`x_amz_bedrock_agentcore_search`) is **not implemented** here — it was

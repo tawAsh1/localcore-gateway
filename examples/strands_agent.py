@@ -22,7 +22,6 @@ from __future__ import annotations
 import os
 import sys
 
-from mcp.client.streamable_http import streamablehttp_client
 from strands import Agent
 from strands.models import BedrockModel
 from strands.tools.mcp import MCPClient
@@ -36,14 +35,13 @@ def main() -> None:
     # No auth header: the local gateway is unauthenticated by design. For real
     # AgentCore Gateway, pass headers={"Authorization": f"Bearer {token}"} and
     # refresh the token before it expires.
-    mcp_client = MCPClient(lambda: streamablehttp_client(MCP_URL))
+    gateway = MCPClient(url=MCP_URL)
 
-    # Start the client once and keep it open while the agent runs.
-    with mcp_client:
-        tools = mcp_client.list_tools_sync()
-        print(f"gateway tools: {[t.tool_name for t in tools]}", file=sys.stderr)
-        agent = Agent(model=BedrockModel(), tools=tools)
-        agent(prompt)
+    # The client itself, not gateway.list_tools_sync(): that returns only the
+    # first page, 30 tools. The agent connects, reads all pages and disconnects.
+    agent = Agent(model=BedrockModel(), tools=[gateway])
+    print(f"gateway tools: {agent.tool_names}", file=sys.stderr)
+    agent(prompt)
 
 
 if __name__ == "__main__":
