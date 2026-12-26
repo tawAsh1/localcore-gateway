@@ -287,8 +287,17 @@ class NativeLambdaInvoker(LambdaInvoker):
                     }
                     output = tail
                 else:
-                    payload = resp["payload"]
-                    function_error = resp["function_error"]
+                    if (status := resp.get("exit_status")) is None:
+                        payload = resp["payload"]
+                        function_error = resp["function_error"]
+                    else:
+                        await self._kill()
+                        function_error = "Unhandled"
+                        payload = {
+                            "errorType": "Runtime.ExitError",
+                            "errorMessage": f"RequestId: {req_id} Error: Runtime exited with error: "
+                            f"exit status {status}",
+                        }
                     output = resp.get("output", "")
                     max_rss = resp.get("max_rss_mb", 0)
 

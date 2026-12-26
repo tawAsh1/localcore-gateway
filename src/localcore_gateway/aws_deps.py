@@ -18,3 +18,14 @@ def require_boto3() -> Any:
     except ImportError as exc:
         raise ValueError("this target/backend requires the aws extra: pip install 'localcore-gateway[aws]'") from exc
     return boto3
+
+
+def aws_session(profile: str | None, region: str | None) -> Any:
+    """A boto3 session; an unknown profile or a broken AWS config is a config error."""
+    boto3 = require_boto3()
+    from botocore.exceptions import BotoCoreError
+
+    try:
+        return boto3.Session(profile_name=profile, region_name=region)
+    except BotoCoreError as exc:
+        raise ValueError(str(exc)) from exc

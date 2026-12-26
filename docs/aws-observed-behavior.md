@@ -76,6 +76,11 @@ protocol version 2025-11-25 unless stated otherwise. AWS can change any of it wi
   timeout is
   `{"errorType":"Sandbox.Timedout","errorMessage":"RequestId: <id> Error: Task timed out after 15.00 seconds"}`.
 
+- Called directly (`lambda.backend: aws`), a Python 3.13 function that returns a
+  `set` gave `Runtime.MarshalError`, one that calls `sys.exit(1)`
+  `Runtime.ExitError`, and one that returns 7 MB `Function.ResponseSizeTooLarge`,
+  with a limit of 6291556 bytes. The `native` backend answers with the same texts.
+
 **Here:** the same, for the canned responses of mock targets too. Differences:
 
 - AWS sends invalid content blocks on to the client. The MCP SDK cannot, so the

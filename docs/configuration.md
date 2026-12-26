@@ -600,7 +600,7 @@ targets:
 | `env` | map<str,str> | `{}` | native/sam (process env during invoke) |
 | `env_file` | string | – | **native**: `.env`-style file merged into the invoke env; `env` overrides it. Relative to the config dir |
 | `propagated_headers_encoding` | `JSON_NESTED` \| `JSON_STRING` | `JSON_NESTED` | all: form of the propagated fields in the client context (AgentCore `propagatedHeadersEncoding`; see [lambda-handlers.md](lambda-handlers.md#propagated-headers-and-query-parameters)) |
-| `region` | string | `us-east-1` | native/sam: ARN / `AWS_REGION`; **aws**: the boto3 client region |
+| `region` | string | `us-east-1` | native/sam: ARN / `AWS_REGION`; **aws**: the boto3 client region, by default the one in the function's ARN, else the profile chain's region |
 
 Validation: `backend: native` requires `handler`; `backend: sam` requires
 `sam_function`; `backend: aws` requires `aws_function`.

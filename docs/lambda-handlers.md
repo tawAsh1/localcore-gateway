@@ -212,10 +212,17 @@ AWS sends it on and the client fails to read it.
 A raised exception produces the Lambda error envelope:
 
 ```json
-{"errorMessage": "...", "errorType": "RuntimeError", "stackTrace": ["..."]}
+{"errorMessage": "...", "errorType": "RuntimeError", "requestId": "...", "stackTrace": ["..."]}
 ```
 
-A timeout has the `errorType` `Sandbox.Timedout`.
+Other failures differ in their `errorType`: `Sandbox.Timedout` (timeout),
+`Runtime.ExitError` (`sys.exit()`; the next call is a cold start),
+`Runtime.MarshalError` (a result that is not JSON) and
+`Function.ResponseSizeTooLarge` (a result over about 6 MB).
+
+`native` encodes results as Lambda's Python runtime does: `Decimal` becomes a
+number, `bytes` a string, a named tuple an object; a `datetime`, `UUID` or `set`
+is a `Runtime.MarshalError`, so convert it first.
 
 The client gets it as is, or a generic message with
 [`server.exception_level: NONE`](configuration.md#exception_level--error-detail-for-clients-exceptionlevel)

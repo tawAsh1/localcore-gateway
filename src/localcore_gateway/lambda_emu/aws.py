@@ -19,21 +19,29 @@ import base64
 import json
 from typing import Any
 
-from localcore_gateway.aws_deps import require_boto3
+from localcore_gateway.aws_deps import aws_session
 from localcore_gateway.config import LambdaFunctionConfig
 from localcore_gateway.lambda_emu.base import InvokeResult, LambdaInvoker
 
 
+def _region(cfg: LambdaFunctionConfig) -> str | None:
+    """The configured region, else the one in the function's ARN; None: that of the AWS profile chain."""
+    if "region" in cfg.model_fields_set:
+        return cfg.region
+    arn = (cfg.aws_function or "").split(":")
+    return arn[3] if arn[0] == "arn" and len(arn) > 3 else None
+
+
 class AwsLambdaInvoker(LambdaInvoker):
     def __init__(self, cfg: LambdaFunctionConfig) -> None:
-        boto3 = require_boto3()
+        session = aws_session(cfg.aws_profile, _region(cfg))
         from botocore.config import Config
 
         self._cfg = cfg
-        session = boto3.Session(profile_name=cfg.aws_profile, region_name=cfg.region)
         # timeout_sec caps the HTTP read; retries off (see module docstring).
         self._client = session.client(
             "lambda",
+            region_name=session.region_name or cfg.region,
             config=Config(read_timeout=cfg.timeout_sec, retries={"max_attempts": 0}),
         )
 

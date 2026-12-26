@@ -308,3 +308,24 @@ def test_backend_aws_without_boto3_says_install_the_extra(monkeypatch):
     cfg = LambdaFunctionConfig(backend="aws", aws_function="my-fn")
     with pytest.raises(ValueError, match=r"pip install 'localcore-gateway\[aws\]'"):
         AwsLambdaInvoker(cfg)
+
+
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        ({"aws_function": "f"}, "ap-northeast-1"),  # the profile chain's
+        ({"aws_function": "arn:aws:lambda:eu-west-1:123456789012:function:f"}, "eu-west-1"),
+        ({"aws_function": "f", "region": "us-east-1"}, "us-east-1"),
+    ],
+)
+def test_backend_aws_region(monkeypatch, config, expected):
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "ap-northeast-1")
+    inv = AwsLambdaInvoker(LambdaFunctionConfig(backend="aws", **config))
+    assert inv._client.meta.region_name == expected
+
+
+def test_unknown_aws_profile_is_a_config_error(monkeypatch, tmp_path):
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "none"))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "none"))
+    with pytest.raises(ValueError, match=r"profile \(nope\) could not be found"):
+        AwsLambdaInvoker(LambdaFunctionConfig(backend="aws", aws_function="f", aws_profile="nope"))
