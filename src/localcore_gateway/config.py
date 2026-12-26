@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import difflib
 import json
+import logging
 import os
 import re
 from collections.abc import Iterable, Iterator
@@ -13,6 +15,8 @@ from typing import Annotated, Any, Literal
 import yaml
 from pydantic import AfterValidator, BaseModel, BeforeValidator, Field, field_validator, model_validator
 from pydantic.json_schema import SkipJsonSchema
+
+logger = logging.getLogger(__name__)
 
 # `${NAME}` (expanded from the environment) or `$${NAME}` (escape: literal
 # `${NAME}`). Bare `$NAME` and any other `$` are left untouched.
@@ -896,6 +900,27 @@ def _parse_env_file(path: str) -> dict[str, str]:
     return out
 
 
+def _unknown_keys(model: BaseModel, raw: Any, path: str = "") -> Iterator[str]:
+    """Describes the keys of ``raw`` that ``model`` was built without, i.e. typos."""
+    if not isinstance(raw, dict):
+        return
+    fields = {alias: name for name, f in type(model).model_fields.items() for alias in (f.alias or name, name)}
+    for key, value in raw.items():
+        where = f"{path}{key}"
+        if key not in fields:
+            if not str(key).startswith("x-"):  # the usual place for YAML anchors
+                close = difflib.get_close_matches(str(key), fields, n=1)
+                yield where + (f" (did you mean {close[0]}?)" if close else "")
+            continue
+        parsed = getattr(model, fields[key])
+        if isinstance(parsed, BaseModel):
+            yield from _unknown_keys(parsed, value, f"{where}.")
+        elif isinstance(parsed, list) and isinstance(value, list) and len(parsed) == len(value):
+            for i, (item, raw_item) in enumerate(zip(parsed, value, strict=True)):
+                if isinstance(item, BaseModel):
+                    yield from _unknown_keys(item, raw_item, f"{where}.{i}.")
+
+
 def load_config(path: str | Path) -> GatewayConfig:
     """Load and validate a gateway config file.
 
@@ -908,5 +933,7 @@ def load_config(path: str | Path) -> GatewayConfig:
     p = Path(path).expanduser().resolve()
     raw = yaml.safe_load(p.read_text()) or {}
     cfg = GatewayConfig.model_validate(_expand_env(raw))
+    for unknown in _unknown_keys(cfg, raw):
+        logger.warning("%s: unknown key ignored: %s", p.name, unknown)
     cfg.source_dir = str(p.parent)
     return cfg

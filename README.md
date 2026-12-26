@@ -170,6 +170,7 @@ targets:
     lambda: { backend: native, handler: handlers.handler }
     tools:
       - name: add
+        description: Add two numbers
         inputSchema:
           type: object
           properties: { a: { type: number }, b: { type: number } }
@@ -180,14 +181,39 @@ targets:
 lcgw tools  -c gateway.yaml
 lcgw invoke -c gateway.yaml demo___add --data '{"a":2,"b":40}'
 lcgw serve  -c gateway.yaml            # MCP at http://127.0.0.1:8080/mcp
-lcgw dev    -c gateway.yaml            # same, with hot reload
-lcgw tail   -c gateway.yaml            # live per-invocation stream (running gateway)
+lcgw dev    -c gateway.yaml            # same, with hot reload (instead of serve)
+lcgw tail   -c gateway.yaml            # live per-invocation stream (running gateway, second terminal)
 lcgw sync   -c gateway.yaml            # re-sync MCP targets (running gateway)
 ```
 
 Point any MCP client at `http://127.0.0.1:8080/mcp`. Richer examples (multi
 target, `math_handlers.py`, Strands agent, MCP-passthrough via
 `mcp_config.yaml`) are in [`examples/`](examples/).
+
+### Add a REST API and an MCP server
+
+Append targets to the same `targets:` list. These two are public and need no key:
+
+```bash
+curl -o weather.json https://api.weather.gov/openapi.json
+```
+
+```yaml
+  - type: openapi
+    name: weather
+    spec_file: weather.json   # set base_url too if the spec has no absolute server URL
+  - type: mcp
+    name: awsdocs
+    url: https://knowledge-mcp.global.api.aws
+```
+
+```bash
+lcgw invoke -c gateway.yaml weather___point --data '{"latitude":39.7456,"longitude":-97.0892}'
+lcgw invoke -c gateway.yaml awsdocs___aws___search_documentation --data '{"search_phrase":"AgentCore Gateway"}'
+```
+
+An MCP target's server must be running when the gateway starts. Before you
+deploy, `lcgw preflight -c gateway.yaml` lists what AWS would reject.
 
 ### From source (development)
 

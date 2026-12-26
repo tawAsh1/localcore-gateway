@@ -102,6 +102,7 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 # CLI: printing to stdout/stderr is the command's purpose.
 "src/localcore_gateway/__main__.py" = ["T201"]
+"src/localcore_gateway/console.py" = ["T201"]
 # examples/ is illustrative Lambda code loaded by path, intentionally NOT a
 # package (no __init__), and may print.
 "examples/**" = ["T201", "INP001"]

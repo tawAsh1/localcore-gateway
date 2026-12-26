@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from datetime import datetime
 
 import httpx
 import pytest
@@ -252,7 +253,8 @@ def test_tail_format_line():
         "payload": '{"sum": 42.0}',
     }
     line = _format_invocation(rec)
-    assert line.startswith("07:27:47 OK")
+    local = datetime.fromisoformat(rec["time"]).astimezone()
+    assert line.startswith(f"{local:%H:%M:%S} OK")
     assert "demo___add (12 ms)" in line
     assert 'args={"a": 2, "b": 40} -> {"sum": 42.0}' in line
     long_payload = "x" * 500

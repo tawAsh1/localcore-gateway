@@ -33,6 +33,10 @@ the `code_root` of every Lambda target and interceptor; edits to handlers or con
 lcgw dev -c examples/config.yaml [--host H] [--port P]
 ```
 
+After an edit that breaks the config, the error is printed and clients wait
+until the next saved change that loads. The same happens if an MCP target's
+server is down during a reload: start it, then save any watched file.
+
 Uses uvicorn's reloader with the `localcore_gateway.app:asgi` factory (config path passed
 via `$LCGW_CONFIG`).
 
@@ -65,7 +69,8 @@ lcgw invoke -c examples/config.yaml demo/add   --data '{"a":2,"b":40}'   # / als
 - `--data`: JSON object of tool arguments (default `{}`).
 - Prints captured Lambda logs to stderr and
   `{"isError": bool, "payload": ...}` to stdout.
-- Exit code `1` if the tool errored, `0` on success, `2` on bad selector.
+- Exit code `1` if the tool errored, `0` on success, `2` on an unknown target or
+  tool, or if `--data` is not a JSON object.
 
 ## `lcgw sync`
 
@@ -101,6 +106,7 @@ lcgw tail -c examples/config.yaml [-n N] [--json]
 
 - `-n N`: show the last N invocations from the backlog first (default: tail
   from "now").
+- Times are local; `--json` has them in UTC.
 - `--json`: emit raw JSONL records instead of formatted lines.
 - Backlog depth is the server's ring buffer (`server.history`, default 1000);
   argument/payload previews are truncated server-side at 4 KB each.
@@ -204,4 +210,4 @@ ERROR  targets[demo].tools[convert]: unsupported JSON Schema keywords: enum; ...
 |---|---|
 | `0` | success |
 | `1` | `invoke`: the tool returned an error; `sync`/`tail`: server unreachable or a target errored; `preflight`: findings at ERROR (or WARN with `--strict`) |
-| `2` | bad arguments / unknown target or selector |
+| `2` | bad arguments / unknown target or tool; the config cannot be loaded or a target cannot be set up (e.g. its MCP server is not running) |

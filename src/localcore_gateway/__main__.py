@@ -5,23 +5,17 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import logging
 import os
 import re
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 from localcore_gateway.config import GatewayConfig, load_config
+from localcore_gateway.console import setup_logging, startup_errors
 from localcore_gateway.gateway import NAME_SEP, build_targets, full_name
 from localcore_gateway.targets.base import Target
-
-
-def _setup_logging() -> None:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s | %(message)s",
-    )
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
@@ -30,12 +24,14 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     from localcore_gateway.app import build_app
     from localcore_gateway.request_context import HTTP_PROTOCOL
 
-    cfg = load_config(args.config)
+    with startup_errors():
+        cfg = load_config(args.config)
     if args.host:
         cfg.server.host = args.host
     if args.port:
         cfg.server.port = args.port
-    app, _mcp, targets = build_app(cfg)
+    with startup_errors():
+        app, _mcp, targets = build_app(cfg)
 
     async def _run() -> None:
         server = uvicorn.Server(
@@ -64,7 +60,8 @@ def _cmd_dev(args: argparse.Namespace) -> int:
 
     from localcore_gateway.request_context import HTTP_PROTOCOL
 
-    cfg = load_config(args.config)
+    with startup_errors():
+        cfg = load_config(args.config)
     if args.host:
         cfg.server.host = args.host
     if args.port:
@@ -93,8 +90,9 @@ def _cmd_dev(args: argparse.Namespace) -> int:
 
 
 def _cmd_tools(args: argparse.Namespace) -> int:
-    cfg = load_config(args.config)
-    targets = build_targets(cfg)
+    with startup_errors():
+        cfg = load_config(args.config)
+        targets = build_targets(cfg)
     out = [
         {
             "name": full_name(t, td.name),
@@ -123,8 +121,17 @@ def _select_tool(selector: str, targets: list[Target]) -> tuple[Target | None, s
 
 
 def _cmd_invoke(args: argparse.Namespace) -> int:
-    cfg = load_config(args.config)
-    targets = build_targets(cfg)
+    try:
+        arguments = json.loads(args.data) if args.data else {}
+    except ValueError as exc:
+        print(f"--data is not valid JSON: {exc}", file=sys.stderr)
+        return 2
+    if not isinstance(arguments, dict):
+        print("--data must be a JSON object, like '{\"a\": 1}'", file=sys.stderr)
+        return 2
+    with startup_errors():
+        cfg = load_config(args.config)
+        targets = build_targets(cfg)
 
     target, tname, tool = _select_tool(args.selector, targets)
     if not tool:
@@ -134,7 +141,10 @@ def _cmd_invoke(args: argparse.Namespace) -> int:
         print(f"unknown target {tname!r}; have {[t.name for t in targets]}", file=sys.stderr)
         return 2
 
-    arguments = json.loads(args.data) if args.data else {}
+    tools = [td.name for td in target.list_tools()]
+    if tool not in tools:
+        print(f"unknown tool {tool!r} on target {tname!r}; have {tools}", file=sys.stderr)
+        return 2
 
     async def _run() -> int:
         try:
@@ -187,7 +197,8 @@ def _format_sync_result(name: str, res: object) -> tuple[str, bool]:
 def _cmd_sync(args: argparse.Namespace) -> int:
     import httpx
 
-    cfg = load_config(args.config)
+    with startup_errors():
+        cfg = load_config(args.config)
     body = {"target": args.target} if args.target else {}
     try:
         resp = httpx.post(_admin_url(cfg, "/-/sync"), json=body, timeout=60.0)
@@ -209,7 +220,7 @@ def _ellipsize(s: str, n: int) -> str:
 
 def _format_invocation(rec: dict) -> str:
     """One tail line: time, status, tool, duration, compact args/result."""
-    t = rec["time"][11:19]  # HH:MM:SS from the ISO timestamp
+    t = datetime.fromisoformat(rec["time"]).astimezone().strftime("%H:%M:%S")  # local, like the server's log
     status = "ERROR" if rec["is_error"] else "OK"
     line = (
         f"{t} {status:<5} {rec['tool']} ({rec['duration_ms']:.0f} ms) "
@@ -223,7 +234,8 @@ def _format_invocation(rec: dict) -> str:
 def _cmd_tail(args: argparse.Namespace) -> int:
     import httpx
 
-    cfg = load_config(args.config)
+    with startup_errors():
+        cfg = load_config(args.config)
     url = _admin_url(cfg, "/-/invocations")
 
     def fetch(since: int, limit: int | None = None) -> dict:
@@ -274,8 +286,9 @@ def _cmd_schema(args: argparse.Namespace) -> int:
 def _cmd_preflight(args: argparse.Namespace) -> int:
     from localcore_gateway.preflight import preflight
 
-    cfg = load_config(args.config)
-    findings = preflight(cfg)
+    with startup_errors():
+        cfg = load_config(args.config)
+        findings = preflight(cfg)
     if not findings:
         print("no findings")
         return 0
@@ -292,7 +305,6 @@ def _cmd_preflight(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    _setup_logging()
     p = argparse.ArgumentParser(
         prog="lcgw",
         description="Local AWS Bedrock AgentCore Gateway (with a local Lambda backend).",
@@ -345,6 +357,7 @@ def main(argv: list[str] | None = None) -> int:
     sp.set_defaults(func=_cmd_preflight)
 
     args = p.parse_args(argv)
+    setup_logging(server=args.cmd in ("serve", "dev"))
     return args.func(args)
 
 

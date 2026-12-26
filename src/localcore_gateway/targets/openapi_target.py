@@ -303,6 +303,11 @@ class OpenAPITarget(Target):
     def __init__(self, cfg: OpenAPITargetConfig, gw: GatewayConfig) -> None:
         self._cfg = cfg
         base_url = gw.openapi_base_url(cfg)
+        if not base_url.lower().startswith(("http://", "https://")):
+            raise ValueError(
+                f"openapi target {cfg.name!r}: server URL {base_url!r} is not absolute; "
+                "set base_url to where the API runs, like https://api.example.com/v1"
+            )
         self._client = instrument(
             httpx.AsyncClient(base_url=base_url, timeout=cfg.timeout_sec, auth=_build_auth(cfg.auth)),
             base_url,

@@ -148,6 +148,38 @@ async def test_progress_and_logs_stream_to_caller():
             assert data["msg"] == "upstream log line"
 
 
+async def test_notifications_reach_every_caller_not_just_the_first():
+    # The upstream session outlives the call that opened it: later calls, from
+    # the same client or another, must get their own notifications.
+    with serve_asgi(_noisy_upstream().http_app(path="/mcp")) as ub:
+        cfg = {"targets": [{"type": "mcp", "name": "up", "url": f"{ub}/mcp"}]}
+        with serve_gateway(cfg) as gw:
+
+            async def call(client, got):
+                async def on_progress(progress, total, message):
+                    got.append((progress, total, message))
+
+                await client.call_tool("up___work", {}, progress_handler=on_progress)
+
+            logs: dict[str, list] = {"first": [], "second": []}
+
+            def log_handler(who):
+                async def on_log(message):
+                    logs[who].append(message.data["msg"])
+
+                return on_log
+
+            async with (
+                Client(gw.url, log_handler=log_handler("first")) as first,
+                Client(gw.url, log_handler=log_handler("second")) as second,
+            ):
+                for client in (first, first, second):
+                    got: list = []
+                    await call(client, got)
+                    assert got == [(1.0, 2.0, "halfway")]
+            assert logs == {"first": ["upstream log line"] * 2, "second": ["upstream log line"]}
+
+
 async def test_notifications_dropped_without_caller_context():
     # Direct target invocation (`lcgw invoke` shape): no server Context to
     # re-emit into -- must be dropped silently, not crash.
@@ -215,6 +247,26 @@ async def test_sampling_round_trip():
                 res = await c.call_tool("up___think", {})
             assert seen["prompt"] == "say something"
             assert res.data == "sampled=hello from the outer LLM"
+
+
+async def test_questions_go_to_the_client_that_called():
+    with serve_asgi(_interactive_upstream().http_app(path="/mcp")) as ub:
+        cfg = {"targets": [{"type": "mcp", "name": "up", "url": f"{ub}/mcp"}]}
+        with serve_gateway(cfg) as gw:
+
+            def client(name):
+                async def on_elicit(_message, _response_type, _params, _context):
+                    return name
+
+                async def on_sample(_messages, _params, _context):
+                    return name
+
+                return Client(gw.url, elicitation_handler=on_elicit, sampling_handler=on_sample, timeout=10)
+
+            async with client("Ada") as ada, client("Bob") as bob:
+                for c, name in ((ada, "Ada"), (bob, "Bob"), (ada, "Ada")):
+                    assert (await c.call_tool("up___ask", {})).data == f"name={name}"
+                    assert (await c.call_tool("up___think", {})).data == f"sampled={name}"
 
 
 async def test_elicitation_rejected_in_stateless_mode():

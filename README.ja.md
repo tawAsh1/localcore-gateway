@@ -137,6 +137,7 @@ targets:
     lambda: { backend: native, handler: handlers.handler }
     tools:
       - name: add
+        description: Add two numbers
         inputSchema:
           type: object
           properties: { a: { type: number }, b: { type: number } }
@@ -147,13 +148,38 @@ targets:
 lcgw tools  -c gateway.yaml
 lcgw invoke -c gateway.yaml demo___add --data '{"a":2,"b":40}'
 lcgw serve  -c gateway.yaml            # MCP は http://127.0.0.1:8080/mcp
-lcgw dev    -c gateway.yaml            # 同上 + ホットリロード
-lcgw tail   -c gateway.yaml            # 呼び出しのライブ表示(稼働中のゲートウェイ)
+lcgw dev    -c gateway.yaml            # 同上 + ホットリロード(serve の代わりに)
+lcgw tail   -c gateway.yaml            # 呼び出しのライブ表示(稼働中のゲートウェイ、別のターミナルで)
 lcgw sync   -c gateway.yaml            # MCP ターゲットの再同期(稼働中のゲートウェイ)
 ```
 
 任意の MCP クライアントを `http://127.0.0.1:8080/mcp` に向けてください。
 より充実した例(マルチターゲット、`math_handlers.py`、Strands エージェント、`mcp_config.yaml` による MCP パススルー)は [`examples/`](examples/) にあります。
+
+### REST API と MCP サーバーを追加する
+
+同じ `targets:` のリストに追記します。次の 2 つは公開されていて、キーは不要です。
+
+```bash
+curl -o weather.json https://api.weather.gov/openapi.json
+```
+
+```yaml
+  - type: openapi
+    name: weather
+    spec_file: weather.json   # 定義に絶対 URL のサーバーがなければ base_url も指定
+  - type: mcp
+    name: awsdocs
+    url: https://knowledge-mcp.global.api.aws
+```
+
+```bash
+lcgw invoke -c gateway.yaml weather___point --data '{"latitude":39.7456,"longitude":-97.0892}'
+lcgw invoke -c gateway.yaml awsdocs___aws___search_documentation --data '{"search_phrase":"AgentCore Gateway"}'
+```
+
+MCP ターゲットのサーバーは、ゲートウェイの起動時に動いている必要があります。
+デプロイ前に `lcgw preflight -c gateway.yaml` を実行すると、AWS に拒否される点がわかります。
 
 ### ソースから動かす(開発用)
 
