@@ -12,7 +12,7 @@ from urllib.parse import parse_qsl, quote, urlencode
 
 import httpx
 
-from localcore_gateway.aws_deps import require_boto3
+from localcore_gateway.aws_deps import aws_session
 
 
 class SigV4Auth(httpx.Auth):
@@ -33,10 +33,9 @@ class SigV4Auth(httpx.Auth):
 
     def __init__(self, auth: Any, *, service: str, kind: str, signed_headers: Iterable[str] = ()) -> None:
         self._signed_headers = {n.lower() for n in signed_headers}
-        boto3 = require_boto3()
+        session = aws_session(auth.profile, auth.region)
         from botocore.auth import SigV4Auth as Signer
 
-        session = boto3.Session(profile_name=auth.profile, region_name=auth.region)
         region = session.region_name
         if not region:
             raise ValueError(f"{kind} target: auth.region is required (no region found in the AWS profile chain)")

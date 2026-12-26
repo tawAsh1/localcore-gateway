@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import decimal
 import importlib
 import importlib.util
 import inspect
@@ -104,6 +105,10 @@ def _max_rss_mb() -> int:
         return 0
 
 
+# Lambda's limit for a synchronous response, as its error message states it.
+_MAX_RESPONSE_BYTES = 6291556
+
+
 class _Context:
     """Minimal AWS Lambda context (the subprocess builds it from ctx fields)."""
 
@@ -128,6 +133,10 @@ class _Context:
         import time
 
         return max(0, int(self._deadline_ms - time.time() * 1000.0))
+
+
+class _ResponseTooLargeError(Exception):
+    pass
 
 
 class _Sink(io.BytesIO):
@@ -157,6 +166,40 @@ class _Capture:
         return data.decode("utf-8", errors="replace")
 
 
+def _json_default(obj: Any) -> Any:
+    """What Lambda's Python runtime (awslambdaric) encodes beyond plain JSON types."""
+    if isinstance(obj, decimal.Decimal):  # DynamoDB's numbers
+        return int(obj) if obj.is_finite() and obj == obj.to_integral_value() else float(obj)
+    if isinstance(obj, bytes):
+        return obj.decode()
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+
+def _namedtuples_to_dicts(obj: Any) -> Any:
+    if isinstance(obj, tuple) and hasattr(obj, "_asdict"):
+        obj = obj._asdict()
+    if isinstance(obj, dict):
+        return {k: _namedtuples_to_dicts(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_namedtuples_to_dicts(v) for v in obj]
+    return obj
+
+
+def _marshal(payload: Any) -> Any:
+    """The handler's result as the caller of a real function gets it. Raises like the runtime."""
+    if isinstance(payload, bytes):  # sent as it is
+        body = payload.decode(errors="replace")
+    else:
+        json.dumps(payload, default=_json_default)  # first: it detects circular references
+        body = json.dumps(_namedtuples_to_dicts(payload), default=_json_default, ensure_ascii=False)
+    if len(body.encode(errors="surrogatepass")) > _MAX_RESPONSE_BYTES:
+        raise _ResponseTooLargeError
+    try:
+        return json.loads(body)
+    except ValueError:  # bytes that are not JSON
+        return body
+
+
 def _invoke(fn: Any, event: Any, ctx: _Context, capture: _Capture) -> dict[str, Any]:
     payload: Any
     function_error: str | None = None
@@ -167,22 +210,36 @@ def _invoke(fn: Any, event: Any, ctx: _Context, capture: _Capture) -> dict[str, 
             payload = asyncio.run(fn(event, ctx))
         else:
             payload = fn(event, ctx)
+    except SystemExit as exc:  # ends the runtime: the parent starts a new one for the next invoke
+        code = exc.code if isinstance(exc.code, int) else int(exc.code is not None)
+        capture.stream.write("".join(traceback.format_exception(exc)))
+        return {"exit_status": code, "output": capture.take(), "max_rss_mb": _max_rss_mb()}
     except BaseException as exc:  # noqa: BLE001  # Lambda: any failure -> envelope
         function_error = "Unhandled"
+        tb = exc.__traceback__
         payload = {
             "errorMessage": str(exc),
             "errorType": type(exc).__name__,
-            "stackTrace": traceback.format_tb(exc.__traceback__),
+            "requestId": ctx.aws_request_id,
+            "stackTrace": traceback.format_tb(tb.tb_next if tb else None),  # without this function
         }
         capture.stream.write("".join(traceback.format_exception(exc)))
     else:
         try:
-            json.dumps(payload, default=str)
-        except (TypeError, ValueError, RecursionError) as exc:  # non-str keys, circular refs
+            payload = _marshal(payload)
+        except _ResponseTooLargeError:
+            function_error = "Unhandled"
+            payload = {
+                "errorMessage": "Response payload size exceeded maximum allowed payload size "
+                f"({_MAX_RESPONSE_BYTES} bytes).",
+                "errorType": "Function.ResponseSizeTooLarge",
+            }
+        except Exception as exc:  # noqa: BLE001  # e.g. a datetime, a circular reference
             function_error = "Unhandled"
             payload = {
                 "errorMessage": f"Unable to marshal response: {exc}",
                 "errorType": "Runtime.MarshalError",
+                "requestId": ctx.aws_request_id,
                 "stackTrace": [],
             }
     return {
