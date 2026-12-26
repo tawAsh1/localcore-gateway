@@ -84,7 +84,7 @@ def test_unreachable_mcp_server_is_named(tmp_path, capsys):
 def test_config_errors_do_not_show_secrets(tmp_path, capsys, monkeypatch):
     monkeypatch.setenv("TOKEN", "s3cret")
     with pytest.raises(SystemExit):
-        main(["tools", "-c", _config(tmp_path, "server: { port: \"${TOKEN}\" }\n" + LAMBDA)])
+        main(["tools", "-c", _config(tmp_path, 'server: { port: "${TOKEN}" }\n' + LAMBDA)])
     err = capsys.readouterr().err
     assert "server.port" in err
     assert "s3cret" not in err
